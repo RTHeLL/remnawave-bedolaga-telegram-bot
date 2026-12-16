@@ -97,25 +97,36 @@ class PaymentCommonMixin:
 
         # Если для пользователя есть незавершённый checkout, предлагаем вернуться к нему.
         if user:
+            cart_data = None
             try:
-                has_saved_cart = await user_cart_service.has_user_cart(user.id)
+                cart_data = await user_cart_service.get_user_cart(user.id)
             except Exception as cart_error:
                 logger.warning(
                     'Не удалось проверить наличие сохраненной корзины у пользователя',
                     user_id=user.id,
                     cart_error=cart_error,
                 )
-                has_saved_cart = False
 
-            if has_saved_cart:
-                keyboard_rows.append(
-                    [
-                        build_miniapp_or_callback_button(
-                            text=texts.RETURN_TO_SUBSCRIPTION_CHECKOUT,
-                            callback_data='return_to_saved_cart',
-                        )
-                    ]
-                )
+            if cart_data:
+                cart_mode = cart_data.get('cart_mode')
+                if cart_mode == 'gift_purchase':
+                    keyboard_rows.append(
+                        [
+                            build_miniapp_or_callback_button(
+                                text=texts.t('GIFT_RETURN_TO_CART_BUTTON', '🎁 Вернуться к подарку'),
+                                callback_data='return_to_gift_cart',
+                            )
+                        ]
+                    )
+                else:
+                    keyboard_rows.append(
+                        [
+                            build_miniapp_or_callback_button(
+                                text=texts.RETURN_TO_SUBSCRIPTION_CHECKOUT,
+                                callback_data='return_to_saved_cart',
+                            )
+                        ]
+                    )
             else:
                 draft_exists = await has_subscription_checkout_draft(user.id)
                 if should_offer_checkout_resume(user, draft_exists, subscription=subscription):
@@ -201,15 +212,19 @@ class PaymentCommonMixin:
         )
 
         try:
-            payment_method = payment_method_title or 'Банковская карта (YooKassa)'
+            payment_method = payment_method_title or get_texts(
+                getattr(user_snapshot, 'language', None) or settings.DEFAULT_LANGUAGE
+            ).t('PAYMENT_NOTICE_011', 'Банковская карта (YooKassa)')
 
             # Стандартное сообщение с полной клавиатурой
             keyboard = await self.build_topup_success_keyboard(user_snapshot)
             message = (
-                '✅ <b>Платеж успешно завершен!</b>\n\n'
-                f'💰 Сумма: {settings.format_price(amount_kopeks)}\n'
-                f'💳 Способ: {payment_method}\n\n'
-                'Средства зачислены на ваш баланс!'
+                get_texts(getattr(user_snapshot, 'language', None) or settings.DEFAULT_LANGUAGE)
+                .t(
+                    'PAYMENT_NOTICE_018',
+                    '✅ <b>Платеж успешно завершен!</b>\n\n💰 Сумма: {v0}\n💳 Способ: {v1}\n\nСредства зачислены на ваш баланс!',
+                )
+                .format(v0=settings.format_price(amount_kopeks), v1=payment_method)
             )
 
             await self.bot.send_message(
@@ -390,30 +405,36 @@ async def send_cart_notification_after_topup(
         try_resume_disabled_daily_after_topup,
     )
 
-    # Try to resume DISABLED daily subscription immediately (highest priority)
-    try:
-        daily_resumed = await try_resume_disabled_daily_after_topup(db, user, bot=bot)
-        if daily_resumed:
-            return False
-    except Exception as daily_error:
-        logger.error(
-            'Ошибка авто-возобновления суточной подписки после пополнения',
-            user_id=user.id,
-            error=daily_error,
-            exc_info=True,
-        )
-
     cart_data = await user_cart_service.get_user_cart(user.id)
-    # В приоритете всегда сохраненная корзина: она отражает явный выбор пользователя
-    # (период/тариф/сумма). Автопродление expired — только когда корзины нет.
-    if cart_data:
-        cart_total = cart_data.get('total_price', 0)
-        if not cart_total:
-            logger.warning(
-                'Сохраненная корзина найдена, но total_price отсутствует или некорректен',
+    subscription_carts = []
+    fresh_cart_intent = bool(cart_data and await user_cart_service.has_topup_intent(user.id, cart_data))
+    if not fresh_cart_intent:
+        subscription_carts = await user_cart_service.get_all_subscription_carts(user.id) or []
+        for candidate in subscription_carts:
+            if await user_cart_service.has_topup_intent(user.id, candidate):
+                fresh_cart_intent = True
+                break
+    has_cart = bool(cart_data or subscription_carts)
+
+    # A fresh explicit checkout owns this top-up. A stale cart must not disable
+    # the existing daily-resume behavior or authorize a purchase on its own.
+    if not fresh_cart_intent:
+        try:
+            daily_resumed = await try_resume_disabled_daily_after_topup(db, user, bot=bot)
+            if daily_resumed:
+                return False
+        except Exception as daily_error:
+            logger.error(
+                'Ошибка авто-возобновления суточной подписки после пополнения',
                 user_id=user.id,
-                cart_total=cart_total,
+                error=daily_error,
+                exc_info=True,
             )
+
+    if has_cart:
+        candidates = ([cart_data] if cart_data else []) + subscription_carts
+        if not any(cart.get('total_price') or cart.get('price_kopeks') for cart in candidates):
+            logger.warning('Сохраненные корзины не содержат корректной цены', user_id=user.id)
             return False
 
         # Пробуем сразу оформить подписку из корзины. Если успешно — внутри сервиса
@@ -501,7 +522,7 @@ async def try_fulfill_guest_purchase(
                 'Webhook amount does not match guest purchase amount',
                 webhook_kopeks=payment_amount_kopeks,
                 purchase_kopeks=existing.amount_kopeks,
-                purchase_token_prefix=purchase_token[:5],
+                purchase_id=existing.id,
                 provider=provider_name,
             )
             await update_purchase_status(db, purchase_token, GuestPurchaseStatus.FAILED)
@@ -524,7 +545,7 @@ async def try_fulfill_guest_purchase(
         ):
             logger.info(
                 'Guest purchase already in terminal state, skipping',
-                purchase_token_prefix=purchase_token[:5],
+                purchase_id=existing.id,
                 status=existing.status,
                 provider=provider_name,
             )
@@ -550,7 +571,7 @@ async def try_fulfill_guest_purchase(
             await db.commit()
             logger.info(
                 'Gift marked as PAID, deferred until claim',
-                purchase_token_prefix=purchase_token[:5],
+                purchase_id=existing.id,
                 provider=provider_name,
             )
             # NaloGO receipt: payment received, fulfillment deferred until code activation
@@ -563,13 +584,13 @@ async def try_fulfill_guest_purchase(
                 else:
                     logger.warning(
                         'Code-only gift has no buyer, skipping NaloGO receipt',
-                        purchase_token_prefix=purchase_token[:5],
+                        purchase_id=existing.id,
                         buyer_user_id=existing.buyer_user_id,
                     )
             except Exception:
                 logger.exception(
                     'Failed to create NaloGO receipt for code-only gift',
-                    purchase_token_prefix=purchase_token[:5],
+                    purchase_id=existing.id,
                 )
             # Best-effort: send the claim link to the recipient (if email) and a
             # durable backstop copy to the buyer. Never blocks the payment flow.
@@ -586,7 +607,7 @@ async def try_fulfill_guest_purchase(
             except Exception:
                 logger.warning(
                     'Failed to send gift claim notification',
-                    purchase_token_prefix=purchase_token[:5],
+                    purchase_id=existing.id,
                 )
             return True
 
@@ -596,7 +617,7 @@ async def try_fulfill_guest_purchase(
         logger.info(
             'Guest purchase fulfilled',
             provider_payment_id=provider_payment_id,
-            purchase_token_prefix=purchase_token[:5],
+            purchase_id=existing.id if existing else None,
             provider=provider_name,
         )
         return True

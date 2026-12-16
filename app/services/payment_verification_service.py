@@ -11,15 +11,17 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
 from app.database.database import AsyncSessionLocal
 from app.database.models import (
+    AnorePayment,
     AntilopayPayment,
     AuraPayPayment,
+    CasheraPayment,
     CisPayPayment,
     CloudPaymentsPayment,
     CryptoBotPayment,
@@ -32,12 +34,14 @@ from app.database.models import (
     LavaPayment,
     MulenPayPayment,
     Pal24Payment,
+    ParityPayPayment,
+    PayHotPayment,
     PaymentMethod,
-    PayPearPayment,
     PlategaPayment,
     RioPayPayment,
     RollyPayPayment,
     SeverPayPayment,
+    TabPayPayment,
     Transaction,
     TransactionType,
     User,
@@ -63,9 +67,10 @@ class PendingPayment:
     status: str
     is_paid: bool
     created_at: datetime
-    user: User
+    user: User | None
     payment: Any
     expires_at: datetime | None = None
+    source: str = 'provider'
 
     def is_recent(self, max_age: timedelta = PENDING_MAX_AGE) -> bool:
         return (datetime.now(UTC) - self.created_at) <= max_age
@@ -86,11 +91,16 @@ SUPPORTED_MANUAL_CHECK_METHODS: frozenset[PaymentMethod] = frozenset(
         PaymentMethod.RIOPAY,
         PaymentMethod.SEVERPAY,
         PaymentMethod.OVERPAY,
-        PaymentMethod.PAYPEAR,
         PaymentMethod.ROLLYPAY,
         PaymentMethod.AURAPAY,
         PaymentMethod.CISPAY,
-        # ETOPLATEZHI / ANTILOPAY / JUPITER / DONUT / LAVA — webhook-driven,
+        PaymentMethod.PAYHOT,
+        PaymentMethod.ANORE,
+        PaymentMethod.ANTILOPAY,
+        PaymentMethod.TABPAY,
+        PaymentMethod.PARITYPAY,
+        PaymentMethod.CASHERA,
+        # ETOPLATEZHI / JUPITER / DONUT / LAVA — webhook-driven,
         # без API-метода синхронизации БД, manual check не реализован.
     }
 )
@@ -113,10 +123,15 @@ SUPPORTED_AUTO_CHECK_METHODS: frozenset[PaymentMethod] = frozenset(
         PaymentMethod.RIOPAY,
         PaymentMethod.SEVERPAY,
         PaymentMethod.OVERPAY,
-        PaymentMethod.PAYPEAR,
         PaymentMethod.ROLLYPAY,
         PaymentMethod.AURAPAY,
         PaymentMethod.CISPAY,
+        PaymentMethod.PAYHOT,
+        PaymentMethod.ANORE,
+        PaymentMethod.ANTILOPAY,
+        PaymentMethod.TABPAY,
+        PaymentMethod.PARITYPAY,
+        PaymentMethod.CASHERA,
     }
 )
 
@@ -132,6 +147,8 @@ def method_display_name(method: PaymentMethod) -> str:
         return 'WATA'
     if method == PaymentMethod.PLATEGA:
         return settings.get_platega_display_name()
+    if method == PaymentMethod.PLATEGA_RECURRENT:
+        return f'{settings.get_platega_display_name()} СБП'
     if method == PaymentMethod.CRYPTOBOT:
         return 'CryptoBot'
     if method == PaymentMethod.HELEKET:
@@ -148,8 +165,6 @@ def method_display_name(method: PaymentMethod) -> str:
         return settings.get_severpay_display_name()
     if method == PaymentMethod.OVERPAY:
         return settings.get_overpay_display_name()
-    if method == PaymentMethod.PAYPEAR:
-        return settings.get_paypear_display_name()
     if method == PaymentMethod.ROLLYPAY:
         return settings.get_rollypay_display_name()
     if method == PaymentMethod.AURAPAY:
@@ -166,6 +181,17 @@ def method_display_name(method: PaymentMethod) -> str:
         return settings.get_lava_display_name()
     if method == PaymentMethod.CISPAY:
         return settings.get_cispay_display_name()
+    if method == PaymentMethod.CASHERA:
+        return settings.get_cashera_display_name()
+    if method == PaymentMethod.PAYHOT:
+        return settings.get_payhot_display_name()
+
+    if method == PaymentMethod.ANORE:
+        return settings.get_anore_display_name()
+    if method == PaymentMethod.TABPAY:
+        return settings.get_tabpay_display_name()
+    if method == PaymentMethod.PARITYPAY:
+        return settings.get_paritypay_display_name()
     if method == PaymentMethod.TELEGRAM_STARS:
         return 'Telegram Stars'
     return method.value
@@ -198,8 +224,6 @@ def _method_is_enabled(method: PaymentMethod) -> bool:
         return settings.is_severpay_enabled()
     if method == PaymentMethod.OVERPAY:
         return settings.is_overpay_enabled()
-    if method == PaymentMethod.PAYPEAR:
-        return settings.is_paypear_enabled()
     if method == PaymentMethod.ROLLYPAY:
         return settings.is_rollypay_enabled()
     if method == PaymentMethod.AURAPAY:
@@ -215,7 +239,18 @@ def _method_is_enabled(method: PaymentMethod) -> bool:
     if method == PaymentMethod.LAVA:
         return settings.is_lava_enabled()
     if method == PaymentMethod.CISPAY:
-        return settings.is_cispay_enabled()
+        return settings.is_cispay_configured()
+    if method == PaymentMethod.CASHERA:
+        return settings.is_cashera_enabled()
+    if method == PaymentMethod.PAYHOT:
+        return settings.is_payhot_configured()
+
+    if method == PaymentMethod.ANORE:
+        return settings.is_anore_configured()
+    if method == PaymentMethod.TABPAY:
+        return settings.is_tabpay_enabled()
+    if method == PaymentMethod.PARITYPAY:
+        return settings.is_paritypay_enabled()
     return False
 
 
@@ -302,6 +337,8 @@ class AutoPaymentVerificationService:
             try:
                 pending = await list_recent_pending_payments(session)
                 candidates = [record for record in pending if record.method in methods and not record.is_paid]
+                if PaymentMethod.PAYHOT in methods:
+                    candidates.extend(await _fetch_payhot_fulfillment_recovery(session))
 
                 if not candidates:
                     logger.debug('Автопроверка пополнений: подходящих ожидающих платежей нет')
@@ -462,14 +499,7 @@ def _is_riopay_pending(payment: RioPayPayment) -> bool:
     if payment.is_paid:
         return False
     status = (payment.status or '').lower()
-    return status in {'pending'}
-
-
-def _is_paypear_pending(payment: PayPearPayment) -> bool:
-    if payment.is_paid:
-        return False
-    status = (payment.status or '').lower()
-    return status in {'pending', 'created', 'processing'}
+    return status == 'pending'
 
 
 def _is_rollypay_pending(payment: RollyPayPayment) -> bool:
@@ -522,10 +552,42 @@ def _is_lava_pending(payment: LavaPayment) -> bool:
 
 
 def _is_cispay_pending(payment: CisPayPayment) -> bool:
-    if payment.is_paid:
+    if payment.is_paid or getattr(payment, 'is_sandbox', False):
         return False
     status = (payment.status or '').lower()
     return status == 'pending'
+
+
+def _is_cashera_pending(payment: CasheraPayment) -> bool:
+    if payment.is_paid:
+        return False
+    return (payment.status or '').lower() == 'pending'
+
+
+def _is_paritypay_pending(payment: ParityPayPayment) -> bool:
+    if payment.is_paid:
+        return False
+    from app.services.payment.paritypay import PARITYPAY_PENDING_STATUSES
+
+    return (payment.status or '').lower() in PARITYPAY_PENDING_STATUSES
+
+
+def _is_anore_pending(payment: AnorePayment) -> bool:
+    return not payment.is_paid and not payment.is_test and (payment.status or '').lower() == 'new'
+
+
+def _is_payhot_pending(payment: PayHotPayment) -> bool:
+    from app.services.payhot_service import CHECKABLE_STATUSES
+
+    return not payment.is_paid and (payment.status or '').lower() in CHECKABLE_STATUSES
+
+
+def _is_tabpay_pending(payment: TabPayPayment) -> bool:
+    if payment.is_paid:
+        return False
+    from app.services.payment.tabpay import TABPAY_PENDING_STATUSES
+
+    return (payment.status or '').lower() in TABPAY_PENDING_STATUSES
 
 
 def _parse_cryptobot_amount_kopeks(payment: CryptoBotPayment) -> int:
@@ -897,32 +959,6 @@ async def _fetch_severpay_payments(db: AsyncSession, cutoff: datetime) -> list[P
     return records
 
 
-async def _fetch_paypear_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
-    stmt = (
-        select(PayPearPayment)
-        .options(selectinload(PayPearPayment.user))
-        .where(PayPearPayment.created_at >= cutoff)
-        .order_by(desc(PayPearPayment.created_at))
-    )
-    result = await db.execute(stmt)
-    records: list[PendingPayment] = []
-    for payment in result.scalars().all():
-        if not _is_paypear_pending(payment):
-            continue
-        record = _build_record(
-            PaymentMethod.PAYPEAR,
-            payment,
-            identifier=payment.order_id,
-            amount_kopeks=payment.amount_kopeks,
-            status=payment.status or '',
-            is_paid=bool(payment.is_paid),
-            expires_at=getattr(payment, 'expires_at', None),
-        )
-        if record:
-            records.append(record)
-    return records
-
-
 async def _fetch_rollypay_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
     stmt = (
         select(RollyPayPayment)
@@ -1013,6 +1049,13 @@ async def _fetch_antilopay_payments(db: AsyncSession, cutoff: datetime) -> list[
     for payment in result.scalars().all():
         if not _is_antilopay_pending(payment):
             continue
+        retry_at = (payment.metadata_json or {}).get('antilopay_check_after')
+        if isinstance(retry_at, str):
+            try:
+                if datetime.fromisoformat(retry_at) > datetime.now(UTC):
+                    continue
+            except (ValueError, TypeError):
+                pass  # Bad historical metadata must not prevent recovery.
         record = _build_record(
             PaymentMethod.ANTILOPAY,
             payment,
@@ -1105,6 +1148,167 @@ async def _fetch_lava_payments(db: AsyncSession, cutoff: datetime) -> list[Pendi
     return records
 
 
+async def _fetch_paritypay_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
+    stmt = (
+        select(ParityPayPayment)
+        .options(selectinload(ParityPayPayment.user))
+        .where(ParityPayPayment.created_at >= cutoff)
+        .order_by(desc(ParityPayPayment.created_at))
+    )
+    result = await db.execute(stmt)
+    records: list[PendingPayment] = []
+    for payment in result.scalars().all():
+        if not _is_paritypay_pending(payment):
+            continue
+        record = _build_record(
+            PaymentMethod.PARITYPAY,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+        if record:
+            records.append(record)
+    return records
+
+
+async def _fetch_tabpay_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
+    stmt = (
+        select(TabPayPayment)
+        .options(selectinload(TabPayPayment.user))
+        .where(TabPayPayment.created_at >= cutoff)
+        .order_by(desc(TabPayPayment.created_at))
+    )
+    result = await db.execute(stmt)
+    records: list[PendingPayment] = []
+    for payment in result.scalars().all():
+        if not _is_tabpay_pending(payment):
+            continue
+        record = _build_record(
+            PaymentMethod.TABPAY,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+        if record:
+            records.append(record)
+    return records
+
+
+async def _fetch_anore_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
+    stmt = (
+        select(AnorePayment)
+        .options(selectinload(AnorePayment.user))
+        .where(AnorePayment.created_at >= cutoff)
+        .order_by(desc(AnorePayment.created_at))
+    )
+    result = await db.execute(stmt)
+    records: list[PendingPayment] = []
+    for payment in result.scalars().all():
+        if not _is_anore_pending(payment):
+            continue
+        record = _build_record(
+            PaymentMethod.ANORE,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+        if record:
+            records.append(record)
+    return records
+
+
+async def _fetch_payhot_fulfillment_recovery(db: AsyncSession) -> list[PendingPayment]:
+    """Background-only durable fulfillment; includes old invoices and unauthenticated guests."""
+    state = PayHotPayment.fulfillment_state['state'].as_string()
+    result = await db.execute(
+        select(PayHotPayment)
+        .options(selectinload(PayHotPayment.user))
+        .where(
+            PayHotPayment.is_paid.is_(True),
+            # Ordinary fulfillment uses done/attention; recurring uses
+            # completed/review. Neither terminal vocabulary belongs in retries.
+            or_(state.is_(None), state.not_in(('done', 'attention', 'completed', 'review'))),
+        )
+        .order_by(PayHotPayment.created_at)
+    )
+    return [
+        PendingPayment(
+            local_id=payment.id,
+            method=PaymentMethod.PAYHOT,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status,
+            is_paid=True,
+            created_at=payment.created_at,
+            expires_at=payment.expires_at,
+            user=payment.user,
+            payment=payment,
+        )
+        for payment in result.scalars().all()
+    ]
+
+
+async def _fetch_payhot_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
+    stmt = (
+        select(PayHotPayment)
+        .options(selectinload(PayHotPayment.user))
+        .where(PayHotPayment.created_at >= cutoff)
+        .order_by(desc(PayHotPayment.created_at))
+    )
+    result = await db.execute(stmt)
+    records: list[PendingPayment] = []
+    for payment in result.scalars().all():
+        if not _is_payhot_pending(payment):
+            continue
+        record = _build_record(
+            PaymentMethod.PAYHOT,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+        if record:
+            records.append(record)
+    return records
+
+
+async def _fetch_cashera_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
+    stmt = (
+        select(CasheraPayment)
+        .options(selectinload(CasheraPayment.user))
+        .where(CasheraPayment.created_at >= cutoff)
+        .order_by(desc(CasheraPayment.created_at))
+    )
+    result = await db.execute(stmt)
+    records: list[PendingPayment] = []
+    for payment in result.scalars().all():
+        if not _is_cashera_pending(payment):
+            continue
+        record = _build_record(
+            PaymentMethod.CASHERA,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+        if record:
+            records.append(record)
+    return records
+
+
 async def _fetch_cispay_payments(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
     stmt = (
         select(CisPayPayment)
@@ -1158,6 +1362,45 @@ async def _fetch_stars_transactions(db: AsyncSession, cutoff: datetime) -> list[
     return records
 
 
+async def _fetch_platega_recurring_charges(db: AsyncSession, cutoff: datetime) -> list[PendingPayment]:
+    """Успешные СБП-автопродления Platega (issue #3279).
+
+    Рекуррентное списание не заводит строку в ``platega_payments``: коллбек
+    пишет только транзакцию SUBSCRIPTION_PAYMENT с методом ``platega``, и в
+    админке такие платежи не показывались вовсе. Фиктивных pending-записей
+    ради отображения здесь не создаётся — читаем транзакции напрямую, ровно
+    как это уже сделано для Telegram Stars.
+
+    Пара «тип + метод» однозначна: обычные пополнения через Platega имеют тип
+    DEPOSIT и свою строку у провайдера, а списания с баланса идут с методом
+    ``balance``.
+    """
+    stmt = (
+        select(Transaction)
+        .options(selectinload(Transaction.user))
+        .where(
+            Transaction.created_at >= cutoff,
+            Transaction.type == TransactionType.SUBSCRIPTION_PAYMENT.value,
+            Transaction.payment_method == PaymentMethod.PLATEGA.value,
+        )
+        .order_by(desc(Transaction.created_at))
+    )
+    result = await db.execute(stmt)
+    records: list[PendingPayment] = []
+    for transaction in result.scalars().all():
+        record = _build_record(
+            PaymentMethod.PLATEGA_RECURRENT,
+            transaction,
+            identifier=transaction.external_id or str(transaction.id),
+            amount_kopeks=abs(transaction.amount_kopeks),
+            status='paid' if transaction.is_completed else 'pending',
+            is_paid=bool(transaction.is_completed),
+        )
+        if record:
+            records.append(record)
+    return records
+
+
 async def list_recent_pending_payments(
     db: AsyncSession,
     *,
@@ -1180,7 +1423,6 @@ async def list_recent_pending_payments(
         await _fetch_kassa_ai_payments(db, cutoff),
         await _fetch_riopay_payments(db, cutoff),
         await _fetch_severpay_payments(db, cutoff),
-        await _fetch_paypear_payments(db, cutoff),
         await _fetch_rollypay_payments(db, cutoff),
         await _fetch_aurapay_payments(db, cutoff),
         await _fetch_etoplatezhi_payments(db, cutoff),
@@ -1189,13 +1431,23 @@ async def list_recent_pending_payments(
         await _fetch_donut_payments(db, cutoff),
         await _fetch_lava_payments(db, cutoff),
         await _fetch_cispay_payments(db, cutoff),
+        await _fetch_cashera_payments(db, cutoff),
+        await _fetch_tabpay_payments(db, cutoff),
+        await _fetch_payhot_payments(db, cutoff),
+        await _fetch_anore_payments(db, cutoff),
+        await _fetch_paritypay_payments(db, cutoff),
         await _fetch_stars_transactions(db, cutoff),
+        await _fetch_platega_recurring_charges(db, cutoff),
     )
 
     records: list[PendingPayment] = []
     for batch in tasks:
         records.extend(batch)
 
+    from app.services.landing_payment_records import exclude_landing_duplicates, fetch_landing_payments
+
+    records.extend(await fetch_landing_payments(db, cutoff))
+    records = await exclude_landing_duplicates(db, records)
     records.sort(key=lambda item: item.created_at, reverse=True)
     return records
 
@@ -1204,8 +1456,17 @@ async def get_payment_record(
     db: AsyncSession,
     method: PaymentMethod,
     local_payment_id: int,
+    *,
+    source: str = 'provider',
 ) -> PendingPayment | None:
     """Load single payment record and normalize it to :class:`PendingPayment`."""
+
+    if source == 'landing':
+        from app.services.landing_payment_records import get_landing_payment
+
+        return await get_landing_payment(db, method, local_payment_id)
+    if source != 'provider':
+        return None
 
     cutoff = datetime.now(UTC) - PENDING_MAX_AGE
 
@@ -1387,21 +1648,6 @@ async def get_payment_record(
             expires_at=getattr(payment, 'expires_at', None),
         )
 
-    if method == PaymentMethod.PAYPEAR:
-        payment = await db.get(PayPearPayment, local_payment_id)
-        if not payment:
-            return None
-        await db.refresh(payment, attribute_names=['user'])
-        return _build_record(
-            method,
-            payment,
-            identifier=payment.order_id,
-            amount_kopeks=payment.amount_kopeks,
-            status=payment.status or '',
-            is_paid=bool(payment.is_paid),
-            expires_at=getattr(payment, 'expires_at', None),
-        )
-
     if method == PaymentMethod.ROLLYPAY:
         payment = await db.get(RollyPayPayment, local_payment_id)
         if not payment:
@@ -1507,6 +1753,81 @@ async def get_payment_record(
             expires_at=getattr(payment, 'expires_at', None),
         )
 
+    if method == PaymentMethod.PARITYPAY:
+        payment = await db.get(ParityPayPayment, local_payment_id)
+        if not payment:
+            return None
+        await db.refresh(payment, attribute_names=['user'])
+        return _build_record(
+            method,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+
+    if method == PaymentMethod.TABPAY:
+        payment = await db.get(TabPayPayment, local_payment_id)
+        if not payment:
+            return None
+        await db.refresh(payment, attribute_names=['user'])
+        return _build_record(
+            method,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+
+    if method == PaymentMethod.PAYHOT:
+        payment = await db.get(PayHotPayment, local_payment_id)
+        if not payment:
+            return None
+        await db.refresh(payment, attribute_names=['user'])
+        return _build_record(
+            method,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+
+    if method == PaymentMethod.ANORE:
+        payment = await db.get(AnorePayment, local_payment_id)
+        if not payment:
+            return None
+        await db.refresh(payment, attribute_names=['user'])
+        return _build_record(
+            method,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+
+    if method == PaymentMethod.CASHERA:
+        payment = await db.get(CasheraPayment, local_payment_id)
+        if not payment:
+            return None
+        await db.refresh(payment, attribute_names=['user'])
+        return _build_record(
+            method,
+            payment,
+            identifier=payment.order_id,
+            amount_kopeks=payment.amount_kopeks,
+            status=payment.status or '',
+            is_paid=bool(payment.is_paid),
+            expires_at=getattr(payment, 'expires_at', None),
+        )
+
     if method == PaymentMethod.CISPAY:
         payment = await db.get(CisPayPayment, local_payment_id)
         if not payment:
@@ -1534,6 +1855,27 @@ async def get_payment_record(
             transaction,
             identifier=transaction.external_id or str(transaction.id),
             amount_kopeks=transaction.amount_kopeks,
+            status='paid' if transaction.is_completed else 'pending',
+            is_paid=bool(transaction.is_completed),
+        )
+
+    if method == PaymentMethod.PLATEGA_RECURRENT:
+        transaction = await db.get(Transaction, local_payment_id)
+        if not transaction:
+            return None
+        await db.refresh(transaction, attribute_names=['user'])
+        # Номер приходит из другой таблицы, поэтому сверяем, что это
+        # действительно списание по СБП-подписке, а не совпадение id.
+        if (
+            transaction.type != TransactionType.SUBSCRIPTION_PAYMENT.value
+            or transaction.payment_method != PaymentMethod.PLATEGA.value
+        ):
+            return None
+        return _build_record(
+            method,
+            transaction,
+            identifier=transaction.external_id or str(transaction.id),
+            amount_kopeks=abs(transaction.amount_kopeks),
             status='paid' if transaction.is_completed else 'pending',
             is_paid=bool(transaction.is_completed),
         )
@@ -1594,13 +1936,6 @@ async def run_manual_check(
                 payment = result.get('payment') if result else None
             else:
                 payment = None
-        elif method == PaymentMethod.PAYPEAR:
-            paypear_payment = await db.get(PayPearPayment, local_payment_id)
-            if paypear_payment:
-                result = await payment_service.check_paypear_payment_status(db, paypear_payment.order_id)
-                payment = result.get('payment') if result else None
-            else:
-                payment = None
         elif method == PaymentMethod.ROLLYPAY:
             rollypay_payment = await db.get(RollyPayPayment, local_payment_id)
             if rollypay_payment:
@@ -1615,10 +1950,54 @@ async def run_manual_check(
                 payment = result.get('payment') if result else None
             else:
                 payment = None
+        elif method == PaymentMethod.CASHERA:
+            cashera_payment = await db.get(CasheraPayment, local_payment_id)
+            if cashera_payment:
+                result = await payment_service.check_cashera_payment_status(db, cashera_payment.order_id)
+                payment = result.get('payment') if result else None
+            else:
+                payment = None
+        elif method == PaymentMethod.ANTILOPAY:
+            antilopay_payment = await db.get(AntilopayPayment, local_payment_id)
+            result = (
+                await payment_service.check_antilopay_payment_status(db, antilopay_payment.order_id)
+                if antilopay_payment
+                else None
+            )
+            payment = result.get('payment') if result else None
         elif method == PaymentMethod.CISPAY:
             cispay_payment = await db.get(CisPayPayment, local_payment_id)
             if cispay_payment:
                 result = await payment_service.check_cispay_payment_status(db, cispay_payment.order_id)
+                payment = result.get('payment') if result else None
+            else:
+                payment = None
+        elif method == PaymentMethod.TABPAY:
+            tabpay_payment = await db.get(TabPayPayment, local_payment_id)
+            if tabpay_payment:
+                result = await payment_service.check_tabpay_payment_status(db, tabpay_payment.order_id)
+                payment = result.get('payment') if result else None
+            else:
+                payment = None
+        elif method == PaymentMethod.ANORE:
+            anore_payment = await db.get(AnorePayment, local_payment_id)
+            if anore_payment:
+                result = await payment_service.check_anore_payment_status(db, anore_payment.order_id)
+                payment = result.get('payment') if result else None
+            else:
+                payment = None
+
+        elif method == PaymentMethod.PAYHOT:
+            payhot_payment = await db.get(PayHotPayment, local_payment_id)
+            if payhot_payment:
+                result = await payment_service.check_payhot_payment_status(db, payhot_payment.id)
+                payment = result.get('payment') if result else None
+            else:
+                payment = None
+        elif method == PaymentMethod.PARITYPAY:
+            paritypay_payment = await db.get(ParityPayPayment, local_payment_id)
+            if paritypay_payment:
+                result = await payment_service.check_paritypay_payment_status(db, paritypay_payment.order_id)
                 payment = result.get('payment') if result else None
             else:
                 payment = None

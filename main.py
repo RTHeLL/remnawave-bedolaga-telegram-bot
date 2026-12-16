@@ -3,6 +3,7 @@ import logging
 import os
 import signal
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
@@ -19,9 +20,11 @@ from app.localization.loader import ensure_locale_templates
 from app.logging_config import _resolve_log_level, setup_logging
 from app.services.backup_service import backup_service
 from app.services.ban_notification_service import ban_notification_service
+from app.services.bot_commands import CommandMenuStore, CommandMenuSync
 from app.services.broadcast_service import broadcast_service
 from app.services.contest_rotation_service import contest_rotation_service
 from app.services.daily_subscription_service import daily_subscription_service
+from app.services.dpichecker.service import dpichecker_service
 from app.services.grace_access_runtime import grace_access_runtime
 from app.services.log_rotation_service import log_rotation_service
 from app.services.maintenance_service import maintenance_service
@@ -35,28 +38,55 @@ from app.services.payment_verification_service import (
     get_enabled_auto_methods,
     method_display_name,
 )
+from app.services.reachability.service import reachability_service
 from app.services.referral_contest_service import referral_contest_service
 from app.services.remnawave_sync_service import remnawave_sync_service
 from app.services.reporting_service import reporting_service
 from app.services.riopay_service import riopay_service
 from app.services.system_settings_service import bot_configuration_service
+from app.services.traffic_accounting_worker import traffic_accounting_worker
 from app.services.traffic_monitoring_service import traffic_monitoring_scheduler
 from app.services.version_service import version_service
 from app.services.web_api_token_service import ensure_default_web_api_token
 from app.utils.log_handlers import ExcludePaymentFilter, LevelFilterHandler
 from app.utils.payment_logger import configure_payment_logger
 from app.utils.startup_timeline import StartupTimeline
+from app.utils.telegram_polling import (
+    start_polling_with_retry,
+    telegram_startup_request_or_stop,
+    wait_for_telegram_or_stop,
+)
 from app.webapi.server import WebAPIServer
 from app.webserver.unified_app import create_unified_app
+
+
+# Уведомление об остановке не должно съесть время остального завершения.
+SHUTDOWN_NOTIFICATION_TIMEOUT_SECONDS = 5
 
 
 class GracefulExit:
     def __init__(self):
         self.exit = False
+        # Каким сигналом остановили — для уведомления об остановке.
+        self.signum: int | None = None
 
     def exit_gracefully(self, signum, frame):
         structlog.get_logger(__name__).info('Получен сигнал, корректное завершение работы', signum=signum)
+        if self.signum is None:
+            self.signum = signum
         self.exit = True
+
+
+def _dpichecker_notifier(bot):
+    """Итог прогона монитора DPI//CHECKER → админ-чат, категория «Инфраструктура»."""
+    from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
+
+    async def notify(text: str) -> bool:
+        return await AdminNotificationService(bot).send_admin_notification(
+            text, category=NotificationCategory.INFRASTRUCTURE
+        )
+
+    return notify
 
 
 async def main():
@@ -176,12 +206,18 @@ async def main():
     traffic_monitoring_task = None
     daily_subscription_task = None
     polling_task = None
+    command_menu_task = None
     web_api_server = None
     telegram_webhook_enabled = False
     polling_enabled = True
     payment_webhooks_enabled = False
 
     summary_logged = False
+    # Для уведомления об остановке: когда бот поднялся и почему он останавливается.
+    # started_at остаётся None, если упал ещё на запуске — это покрывает краш-отчёт.
+    started_at: datetime | None = None
+    shutdown_error: BaseException | None = None
+    shutdown_source: str | None = None
 
     try:
         skip_migration = os.getenv('SKIP_MIGRATION', 'false').lower() == 'true'
@@ -297,6 +333,28 @@ async def main():
             except Exception as error:
                 stage.warning(f'Не удалось загрузить конфигурацию: {error}')
                 logger.error('❌ Не удалось загрузить конфигурацию', error=error)
+            # Переключатели уведомлений истёкшим и настройки поддержки раньше жили в JSON-файлах
+            # в data/ — один раз переносятся в базу, чтобы прежние значения операторов не пропали.
+            try:
+                from app.database.database import AsyncSessionLocal
+                from app.services.notification_settings_service import NotificationSettingsService
+                from app.services.support_settings_service import SupportSettingsService
+
+                async with AsyncSessionLocal() as db:
+                    imported = {
+                        **await NotificationSettingsService.import_legacy_file(db),
+                        **await SupportSettingsService.import_legacy_file(db),
+                    }
+                if imported:
+                    stage.log(f'Настройки перенесены из файлов в базу: {len(imported)}')
+            except Exception as error:
+                logger.error('❌ Не удалось перенести настройки из файлов в базу', error=error)
+
+        bot_run_mode = settings.get_bot_run_mode()
+        polling_enabled = bot_run_mode == 'polling'
+        telegram_webhook_enabled = bot_run_mode == 'webhook'
+        if telegram_webhook_enabled and not settings.get_telegram_webhook_url():
+            raise ValueError('WEBHOOK_URL is required when BOT_RUN_MODE=webhook')
 
         bot = None
         dp = None
@@ -304,7 +362,16 @@ async def main():
             bot, dp = await setup_bot()
             stage.log('Кеш и FSM подготовлены')
 
-        bot_user = await bot.get_me()
+        # Сетевой сбой здесь не должен завершать процесс: Docker перезапустит
+        # контейнер, и сбой превратится в цикл рестартов.
+        if not await wait_for_telegram_or_stop(bot, lambda: killer.exit):
+            logger.info('Остановка запрошена, пока Telegram был недоступен')
+            return
+
+        bot_user = await bot.me()
+        command_menu_task = asyncio.create_task(
+            CommandMenuSync(bot, CommandMenuStore(bot.id)).run(), name='telegram-command-menus'
+        )
         if bot_user.username and not settings.BOT_USERNAME:
             settings.BOT_USERNAME = bot_user.username
             logger.info('BOT_USERNAME auto-detected', bot_username=bot_user.username)
@@ -314,12 +381,25 @@ async def main():
         await configure_chat_menu_button(bot)
 
         monitoring_service.bot = bot
+        grace_access_runtime.bot = bot
         maintenance_service.set_bot(bot)
         broadcast_service.set_bot(bot)
         ban_notification_service.set_bot(bot)
         traffic_monitoring_scheduler.set_bot(bot)
         daily_subscription_service.set_bot(bot)
         telegram_notifier.set_bot(bot)
+
+        # Хранилище ошибок: пишет события ДО попытки доставки в Telegram,
+        # поэтому они переживают недоступность всех путей до чата.
+        from app.services.system_error_log_service import system_error_log_service
+
+        await system_error_log_service.start()
+
+        # Очередь повторной отправки писем: без неё письмо, не ушедшее во время
+        # обрыва SMTP-канала, терялось молча — включая код регистрации.
+        from app.services.email_retry_service import email_retry_service
+
+        await email_retry_service.start()
 
         from app.services.channel_subscription_service import channel_subscription_service
 
@@ -425,8 +505,6 @@ async def main():
                     if status.send_to_telegram:
                         stage.log('Отправка в Telegram: включена')
                     if status.next_rotation:
-                        from datetime import datetime
-
                         next_dt = datetime.fromisoformat(status.next_rotation)
                         stage.log(f'Следующая ротация: {next_dt.strftime("%d.%m.%Y %H:%M")}')
                 except Exception as e:
@@ -465,6 +543,11 @@ async def main():
             except Exception as e:
                 stage.warning(f'Grace-доступ безопасно отключён из-за ошибки конфигурации: {e}')
                 logger.error('Ошибка запуска grace-доступа; основной бот продолжает работу', error=e)
+
+        try:
+            await traffic_accounting_worker.start()
+        except Exception as error:
+            logger.warning('Traffic accounting worker startup failed', error_type=type(error).__name__)
 
         # Разовая фоновая чистка накопившихся дублей тарифных подписок (multi-tariff):
         # лишние истёкшие дубли удаляются из БД и панели вместе, как штатное удаление.
@@ -550,10 +633,6 @@ async def main():
             else:
                 stage.skip('NaloGO отключен настройками')
 
-        bot_run_mode = settings.get_bot_run_mode()
-        polling_enabled = bot_run_mode == 'polling'
-        telegram_webhook_enabled = bot_run_mode == 'webhook'
-
         payment_webhooks_enabled = any(
             [
                 settings.TRIBUTE_ENABLED,
@@ -620,13 +699,18 @@ async def main():
                     stage.warning('WEBHOOK_URL не задан, пропускаем настройку webhook')
                 else:
                     allowed_updates = dp.resolve_used_update_types()
-                    await bot.set_webhook(
-                        url=webhook_url,
-                        secret_token=settings.WEBHOOK_SECRET_TOKEN,
-                        drop_pending_updates=False,  # Обрабатываем накопившиеся обновления
-                        allowed_updates=allowed_updates,
-                        **({'ip_address': settings.WEBHOOK_IP} if settings.WEBHOOK_IP else {}),
-                    )
+                    if not await telegram_startup_request_or_stop(
+                        lambda: bot.set_webhook(
+                            url=webhook_url,
+                            secret_token=settings.WEBHOOK_SECRET_TOKEN,
+                            drop_pending_updates=False,  # Обрабатываем накопившиеся обновления
+                            allowed_updates=allowed_updates,
+                            **({'ip_address': settings.WEBHOOK_IP} if settings.WEBHOOK_IP else {}),
+                        ),
+                        lambda: killer.exit,
+                        operation='setWebhook',
+                    ):
+                        return
                     stage.log(f'Webhook установлен: {webhook_url}')
                     stage.log(f'Allowed updates: {", ".join(sorted(allowed_updates)) if allowed_updates else "all"}')
                     stage.success('Telegram webhook активен')
@@ -640,6 +724,31 @@ async def main():
         ) as stage:
             monitoring_task = asyncio.create_task(monitoring_service.start_monitoring())
             stage.log(f'Интервал опроса: {settings.MONITORING_INTERVAL}с')
+
+        async with timeline.stage(
+            'Доступность из РФ (bschekbot)',
+            '📶',
+            success_message='Обходчик задач проверки запущен',
+        ) as stage:
+            reachability_enabled = settings.is_bschek_enabled() and settings.is_bschek_configured()
+            if reachability_enabled:
+                reachability_service.start_background()
+                stage.log('Незавершённые задачи будут подхвачены обходчиком')
+            else:
+                stage.skip('Интеграция bschekbot выключена или без ключа')
+
+        async with timeline.stage(
+            'DPI//CHECKER',
+            '🧱',
+            success_message='Обходчик мониторов запущен',
+        ) as stage:
+            dpichecker_notify = _dpichecker_notifier(bot)
+            # Модуль могут включить из кабинета на ходу — цикл здоровья ниже сверяется с настройками.
+            dpichecker_service.sync_background(dpichecker_notify)
+            if dpichecker_service.background_running:
+                stage.log('Итоги мониторов из кабинета будут приходить в админ-чат')
+            else:
+                stage.skip('DPI//CHECKER выключен или без ключа')
 
         async with timeline.stage(
             'Служба техработ',
@@ -707,7 +816,15 @@ async def main():
             success_message='Aiogram polling запущен',
         ) as stage:
             if polling_enabled:
-                polling_task = asyncio.create_task(dp.start_polling(bot, skip_updates=False))
+                # A webhook survives process restarts and prevents getUpdates.
+                # Keep queued updates when changing the transport to polling.
+                if not await telegram_startup_request_or_stop(
+                    lambda: bot.delete_webhook(drop_pending_updates=False),
+                    lambda: killer.exit,
+                    operation='deleteWebhook',
+                ):
+                    return
+                polling_task = asyncio.create_task(start_polling_with_retry(dp, bot, skip_updates=False))
                 stage.log('skip_updates=False — накопившиеся обновления будут обработаны')
             else:
                 polling_task = None
@@ -783,6 +900,8 @@ async def main():
         except Exception as startup_notify_error:
             logger.warning('Не удалось отправить стартовое уведомление', startup_notify_error=startup_notify_error)
 
+        started_at = datetime.now(UTC)
+
         try:
             while not killer.exit:
                 await asyncio.sleep(1)
@@ -798,6 +917,13 @@ async def main():
                     if exception:
                         logger.error('Служба техработ завершилась с ошибкой', error=exception)
                         maintenance_task = asyncio.create_task(maintenance_service.start_monitoring())
+
+                if reachability_enabled:
+                    # Идемпотентно: перезапускает только упавший обходчик, живой не трогает.
+                    reachability_service.start_background()
+
+                # Идемпотентно и по живым настройкам: включили — запустит, выключили — остановит.
+                dpichecker_service.sync_background(dpichecker_notify)
 
                 if version_check_task and version_check_task.done():
                     exception = version_check_task.exception()
@@ -849,10 +975,12 @@ async def main():
                     exception = polling_task.exception()
                     if exception:
                         logger.error('Polling завершился с ошибкой', error=exception)
+                        shutdown_error, shutdown_source = exception, 'polling'
                         break
 
         except Exception as e:
             logger.error('Ошибка в основном цикле', error=e)
+            shutdown_error, shutdown_source = e, 'main_loop'
 
     except Exception as e:
         logger.error('❌ Критическая ошибка при запуске', error=e)
@@ -864,6 +992,20 @@ async def main():
             summary_logged = True
         logger.info('🛑 Начинается корректное завершение работы...')
 
+        # Первым делом, пока сессия бота жива: остальное завершение может не уложиться
+        # в отведённые Docker'ом ~10 секунд, и сообщение не ушло бы вовсе.
+        if started_at is not None and 'bot' in locals():
+            try:
+                from app.services.startup_notification_service import ShutdownReason, send_shutdown_notification
+
+                reason = ShutdownReason(signum=killer.signum, error=shutdown_error, source=shutdown_source)
+                await asyncio.wait_for(
+                    send_shutdown_notification(bot, reason, started_at=started_at),
+                    timeout=SHUTDOWN_NOTIFICATION_TIMEOUT_SECONDS,
+                )
+            except Exception as shutdown_notify_error:
+                logger.warning('Не удалось отправить уведомление об остановке', error=shutdown_notify_error)
+
         logger.info('ℹ️ Остановка сервиса автопроверки пополнений...')
         try:
             await auto_payment_verification_service.stop()
@@ -874,10 +1016,19 @@ async def main():
             logger.info('ℹ️ Остановка службы мониторинга...')
             monitoring_service.stop_monitoring()
             monitoring_task.cancel()
-            try:
-                await monitoring_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.wait([monitoring_task])
+
+        logger.info('ℹ️ Остановка обходчика мониторов DPI//CHECKER...')
+        try:
+            await dpichecker_service.stop_background()
+        except Exception as error:
+            logger.warning('Не удалось остановить обходчик мониторов DPI//CHECKER', error=error)
+
+        logger.info('ℹ️ Остановка обходчика задач проверки доступности...')
+        try:
+            await reachability_service.stop_background()
+        except Exception as error:
+            logger.warning('Не удалось остановить обходчик задач проверки', error=error)
 
         if maintenance_task and not maintenance_task.done():
             logger.info('ℹ️ Остановка службы техработ...')
@@ -926,6 +1077,15 @@ async def main():
         except Exception as e:
             logger.error('Ошибка остановки сервиса конкурсов', error=e)
 
+        try:
+            await traffic_accounting_worker.stop()
+        except Exception as error:
+            logger.warning('Traffic accounting worker shutdown failed', error_type=type(error).__name__)
+
+        if command_menu_task is not None:
+            command_menu_task.cancel()
+            await asyncio.gather(command_menu_task, return_exceptions=True)
+
         logger.info('ℹ️ Остановка сервиса grace-доступа...')
         try:
             await grace_access_runtime.stop()
@@ -950,6 +1110,23 @@ async def main():
                 await log_rotation_service.stop()
             except Exception as e:
                 logger.error('Ошибка остановки сервиса ротации логов', error=e)
+
+        logger.info('ℹ️ Остановка очереди повторной отправки писем...')
+        try:
+            from app.services.email_retry_service import email_retry_service
+
+            await email_retry_service.stop()
+        except Exception as e:
+            logger.warning('Ошибка остановки очереди повторной отправки писем', error=e)
+
+        logger.info('ℹ️ Остановка журнала системных ошибок...')
+        try:
+            from app.services.system_error_log_service import system_error_log_service
+
+            await system_error_log_service.stop()
+        except Exception as e:
+            # warning: error отсюда ушёл бы в тот же конвейер, который мы гасим
+            logger.warning('Ошибка остановки журнала системных ошибок', error=e)
 
         logger.info('ℹ️ Остановка очереди чеков NaloGO...')
         try:

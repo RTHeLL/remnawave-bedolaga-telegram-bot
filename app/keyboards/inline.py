@@ -10,12 +10,14 @@ from app.config import PERIOD_PRICES, settings
 from app.database.models import User
 from app.localization.loader import DEFAULT_LANGUAGE
 from app.localization.texts import get_texts
+from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
 from app.utils.miniapp_buttons import build_miniapp_or_callback_button
 from app.utils.price_display import PriceInfo, format_price_button
 from app.utils.pricing_utils import (
     apply_percentage_discount,
     format_period_description,
 )
+from app.utils.subscription_mirrors import get_subscription_mirrors
 from app.utils.subscription_utils import (
     get_display_subscription_link,
     get_happ_cryptolink_redirect_link,
@@ -23,6 +25,58 @@ from app.utils.subscription_utils import (
 
 
 logger = structlog.get_logger(__name__)
+
+
+def add_subscription_mirror_selector(
+    markup: InlineKeyboardMarkup, subscription, language: str = DEFAULT_LANGUAGE
+) -> InlineKeyboardMarkup:
+    """Add a context-bound selector; never expose mirrors in hidden/crypto modes."""
+    sub_id = getattr(subscription, 'id', None)
+    if not sub_id or not get_subscription_mirrors(getattr(subscription, 'subscription_url', None)):
+        return markup
+    if any((button.callback_data or '').startswith('sub_mirrors:') for row in markup.inline_keyboard for button in row):
+        return markup
+    # Post-purchase and promo keyboards can contain legacy unscoped callbacks.
+    # Bind those to the same subscription as the selector without mutating callers.
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                button.model_copy(update={'callback_data': f'{button.callback_data}:{sub_id}'})
+                if button.callback_data in {'subscription_connect', 'open_subscription_link'}
+                else button
+                for button in buttons
+            ]
+            for buttons in markup.inline_keyboard
+        ]
+    )
+    texts = get_texts(language)
+    row = [
+        InlineKeyboardButton(
+            text=texts.t('SUBSCRIPTION_MIRROR_SELECTOR', 'Ссылка: {label} ▾').format(
+                label=texts.t('SUBSCRIPTION_MIRROR_MAIN', 'Основная')
+            ),
+            callback_data=f'sub_mirrors:{sub_id}:0:main',
+        )
+    ]
+    position = len(markup.inline_keyboard)
+    canonical = getattr(subscription, 'subscription_url', None)
+    for index, buttons in enumerate(markup.inline_keyboard):
+        if any(
+            button.url == canonical
+            or (button.web_app and button.web_app.url == canonical)
+            or (button.callback_data or '').split(':')[0] in {'subscription_connect', 'open_subscription_link', 'sl'}
+            for button in buttons
+        ):
+            position = index + 1
+            break
+        if any(
+            (button.callback_data or '').split(':')[0] in {'back_to_menu', 'menu_subscription', 'sm'}
+            for button in buttons
+        ):
+            position = min(position, index)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[*markup.inline_keyboard[:position], row, *markup.inline_keyboard[position:]]
+    )
 
 
 async def get_main_menu_keyboard_async(
@@ -137,7 +191,9 @@ async def get_main_menu_keyboard_async(
             has_autopay=has_autopay,
         )
 
-        return await MenuLayoutService.build_keyboard(db, context)
+        return add_subscription_mirror_selector(
+            await MenuLayoutService.build_keyboard(db, context), subscription, language
+        )
 
     # Fallback на синхронную версию
     return get_main_menu_keyboard(
@@ -551,7 +607,9 @@ def _build_cabinet_main_menu_keyboard(
                         )
                     ]
                     if section_cfg.get('enabled', True):
-                        admin_web_text = section_cfg.get('labels', {}).get(language, '') or '🖥 Веб-Админка'
+                        admin_web_text = section_cfg.get('labels', {}).get(language, '') or texts.t(
+                            'MENU_WEB_ADMIN', '🖥 Веб-Админка'
+                        )
                         admin_row.append(_cabinet_button(admin_web_text, '/admin', 'admin_panel'))
                     keyboard_rows.append(admin_row)
                     continue  # bypass max_per_row chunking
@@ -563,7 +621,9 @@ def _build_cabinet_main_menu_keyboard(
 
     # -- Moderator panel (only when not admin — admin row handled above) --
     if is_moderator and not is_admin:
-        keyboard_rows.append([InlineKeyboardButton(text='🧑‍⚖️ Модерация', callback_data='moderator_panel')])
+        keyboard_rows.append(
+            [InlineKeyboardButton(text=get_texts(language).t('MODERATION_BUTTON'), callback_data='moderator_panel')]
+        )
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
 
@@ -804,9 +864,11 @@ def get_main_menu_keyboard(
         logger.debug('DEBUG KEYBOARD: Админ кнопка НЕ добавлена')
     # Moderator access (limited support panel)
     if (not is_admin) and is_moderator:
-        keyboard.append([InlineKeyboardButton(text='🧑‍⚖️ Модерация', callback_data='moderator_panel')])
+        keyboard.append(
+            [InlineKeyboardButton(text=get_texts(language).t('MODERATION_BUTTON'), callback_data='moderator_panel')]
+        )
 
-    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+    return add_subscription_mirror_selector(InlineKeyboardMarkup(inline_keyboard=keyboard), subscription, language)
 
 
 def get_info_menu_keyboard(
@@ -1059,7 +1121,8 @@ def get_insufficient_balance_keyboard(
     language: str = DEFAULT_LANGUAGE,
     resume_callback: str | None = None,
     amount_kopeks: int | None = None,
-    has_saved_cart: bool = False,  # Новый параметр для указания наличия сохраненной корзины
+    has_saved_cart: bool = False,
+    resume_text: str | None = None,
 ) -> InlineKeyboardMarkup:
     texts = get_texts(language)
     keyboard = get_payment_methods_keyboard(amount_kopeks or 0, language)
@@ -1079,12 +1142,13 @@ def get_insufficient_balance_keyboard(
             )
             back_row_index = len(keyboard.inline_keyboard) - 1
 
-    # Если есть сохраненная корзина, добавляем кнопку возврата к оформлению
+    # Если есть сохраненная корзина или передан resume_callback, добавляем кнопку возврата
+    button_label = resume_text or texts.RETURN_TO_SUBSCRIPTION_CHECKOUT
     if has_saved_cart:
         return_row = [
             InlineKeyboardButton(
-                text=texts.RETURN_TO_SUBSCRIPTION_CHECKOUT,
-                callback_data='return_to_saved_cart',
+                text=button_label,
+                callback_data=resume_callback or 'return_to_saved_cart',
             )
         ]
         insert_index = back_row_index if back_row_index is not None else len(keyboard.inline_keyboard)
@@ -1092,7 +1156,7 @@ def get_insufficient_balance_keyboard(
     elif resume_callback:
         return_row = [
             InlineKeyboardButton(
-                text=texts.RETURN_TO_SUBSCRIPTION_CHECKOUT,
+                text=button_label,
                 callback_data=resume_callback,
             )
         ]
@@ -1103,7 +1167,12 @@ def get_insufficient_balance_keyboard(
 
 
 def get_subscription_keyboard(
-    language: str = DEFAULT_LANGUAGE, has_subscription: bool = False, is_trial: bool = False, subscription=None
+    language: str = DEFAULT_LANGUAGE,
+    has_subscription: bool = False,
+    is_trial: bool = False,
+    subscription=None,
+    gift_enabled: bool = False,
+    cispay_recurring: bool = False,
 ) -> InlineKeyboardMarkup:
     from app.config import settings
 
@@ -1116,6 +1185,15 @@ def get_subscription_keyboard(
         if settings.is_multi_tariff_enabled() and subscription and hasattr(subscription, 'id')
         else ''
     )
+
+    if has_subscription and cispay_recurring and subscription is not None:
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('CISREC_TITLE', 'Автоплатёж CisPay'), callback_data=f'cisrec:menu:{subscription.id}'
+                )
+            ]
+        )
 
     if has_subscription:
         subscription_link = get_display_subscription_link(subscription) if subscription else None
@@ -1203,6 +1281,9 @@ def get_subscription_keyboard(
             # Проверяем, является ли тариф суточным
             tariff = getattr(subscription, 'tariff', None) if subscription else None
             is_daily_tariff = tariff and getattr(tariff, 'is_daily', False)
+            # Куплена в классике, потом включили тарифы: продлить нельзя,
+            # автоплатёж не работает — в меню один путь, «Перейти на тариф».
+            is_legacy_subscription = _legacy_subscription(subscription)
 
             if is_daily_tariff:
                 # Для суточного тарифа: проверяем статус подписки
@@ -1224,6 +1305,18 @@ def get_subscription_keyboard(
                 keyboard.append(
                     [InlineKeyboardButton(text=pause_text, callback_data='toggle_daily_subscription_pause')]
                 )
+            elif is_legacy_subscription:
+                # Старая подписка (куплена в классике, тарифа нет, а оператор на
+                # тарифах): продления и автоплатежа у неё нет, единственный путь —
+                # выбрать тариф, он надевается на эту же подписку.
+                keyboard.append(
+                    [
+                        InlineKeyboardButton(
+                            text=texts.t('MOVE_TO_TARIFF_BUTTON', '📦 Перейти на тариф'),
+                            callback_data='tariff_switch',
+                        )
+                    ]
+                )
             else:
                 # Для обычного тарифа: [Продлить] [Автоплатеж]
                 keyboard.append(
@@ -1243,7 +1336,7 @@ def get_subscription_keyboard(
                     callback_data='subscription_settings',
                 )
             ]
-            if settings.is_tariffs_mode() and subscription:
+            if settings.is_tariffs_mode() and subscription and not is_legacy_subscription:
                 # На истёкшей/отключённой подписке смена тарифа недоступна (хендлер её
                 # блокирует) — раньше кнопка «Тариф» всё равно показывалась и вела в тупик.
                 # Теперь для таких подписок показываем «Купить тариф» (покупку с нуля).
@@ -1275,6 +1368,9 @@ def get_subscription_keyboard(
             if subscription and (subscription.traffic_limit_gb or 0) > 0:
                 if settings.is_tariffs_mode() and tariff:
                     show_traffic_topup = tariff.can_topup_traffic()
+                elif is_legacy_subscription:
+                    # Старая подписка: классические пакеты трафика ей не продаём — сперва переход на тариф.
+                    show_traffic_topup = False
                 elif settings.is_traffic_topup_enabled() and not settings.is_traffic_topup_blocked():
                     show_traffic_topup = True
 
@@ -1287,9 +1383,19 @@ def get_subscription_keyboard(
                     ]
                 )
 
+    if gift_enabled:
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('GIFT_SUBSCRIPTION_BUTTON', '🎁 Подарить подписку'),
+                    callback_data='subscription_gift',
+                )
+            ]
+        )
+
     keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')])
 
-    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+    return add_subscription_mirror_selector(InlineKeyboardMarkup(inline_keyboard=keyboard), subscription, language)
 
 
 def get_payment_methods_keyboard_with_cart(
@@ -1301,7 +1407,11 @@ def get_payment_methods_keyboard_with_cart(
 
     # Добавляем кнопку "Очистить корзину"
     keyboard.inline_keyboard.append(
-        [InlineKeyboardButton(text='🗑️ Очистить корзину и вернуться', callback_data='clear_saved_cart')]
+        [
+            InlineKeyboardButton(
+                text=get_texts(language).t('CART_CLEAR_AND_RETURN_BUTTON'), callback_data='clear_saved_cart'
+            )
+        ]
     )
 
     # Добавляем кнопку возврата к оформлению подписки
@@ -1319,8 +1429,12 @@ def get_subscription_confirm_keyboard_with_cart(language: str = 'ru') -> InlineK
     texts = get_texts(language)
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text='✅ Подтвердить покупку', callback_data='subscription_confirm')],
-            [InlineKeyboardButton(text='🗑️ Очистить корзину', callback_data='clear_saved_cart')],
+            [
+                InlineKeyboardButton(
+                    text=get_texts(language).t('TARIFF_PURCHASE_CONFIRM_BUTTON'), callback_data='subscription_confirm'
+                )
+            ],
+            [InlineKeyboardButton(text=get_texts(language).t('CART_CLEAR_BUTTON'), callback_data='clear_saved_cart')],
             [
                 InlineKeyboardButton(
                     text=texts.BACK,
@@ -1334,12 +1448,16 @@ def get_subscription_confirm_keyboard_with_cart(language: str = 'ru') -> InlineK
 def get_insufficient_balance_keyboard_with_cart(
     language: str = 'ru',
     amount_kopeks: int = 0,
+    resume_callback: str | None = None,
+    resume_text: str | None = None,
 ) -> InlineKeyboardMarkup:
     # Используем обновленную версию с флагом has_saved_cart=True
     keyboard = get_insufficient_balance_keyboard(
         language,
         amount_kopeks=amount_kopeks,
         has_saved_cart=True,
+        resume_callback=resume_callback,
+        resume_text=resume_text,
     )
 
     # Добавляем кнопку очистки корзины в начало
@@ -1347,7 +1465,7 @@ def get_insufficient_balance_keyboard_with_cart(
         0,
         [
             InlineKeyboardButton(
-                text='🗑️ Очистить корзину и вернуться',
+                text=get_texts(language).t('CART_CLEAR_AND_RETURN_BUTTON'),
                 callback_data='clear_saved_cart',
             )
         ],
@@ -1599,30 +1717,50 @@ def get_balance_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMark
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
-def _apply_payment_name_overrides(keyboard: list[list[InlineKeyboardButton]]) -> None:
-    """Replace payment-method button labels with cabinet-set display names.
+def _payment_callback_method(data: str) -> str:
+    if data.startswith('topup_amount|'):
+        parts = data.split('|')
+        return parts[1] if len(parts) > 1 else ''
+    return data[len('topup_') :] if data.startswith('topup_') else ''
 
-    Bot keyboards build labels from locale strings / ``*_DISPLAY_NAME`` settings,
-    which ignore the per-method overrides operators set in the cabinet
-    (``PaymentMethodConfig.display_name``). Here we decode the method_id from each
-    ``topup_*`` callback and, when an override exists, show it — so bot button
-    labels stay in sync with the cabinet. No override -> the original label is kept.
-    """
+
+def _apply_payment_name_overrides(
+    keyboard: list[list[InlineKeyboardButton]],
+    language: str = DEFAULT_LANGUAGE,
+) -> None:
+    """Apply configured names without erasing the distinction between YooKassa rails."""
     from app.services.payment_method_config_service import get_display_name_override
 
+    texts = get_texts(language)
     for row in keyboard:
         for idx, button in enumerate(row):
-            data = button.callback_data or ''
-            if data.startswith('topup_amount|'):
-                parts = data.split('|')
-                method = parts[1] if len(parts) > 1 else ''
-            elif data.startswith('topup_'):
-                method = data[len('topup_') :]
-            else:
-                continue
+            method = _payment_callback_method(button.callback_data or '')
             override = get_display_name_override(method) if method else None
             if override:
+                if method == 'yookassa_sbp':
+                    override = texts.t('PAYMENT_SBP_PROVIDER').format(provider=override)
+                elif method == 'yookassa':
+                    override = texts.t('PAYMENT_CARD_PROVIDER').format(provider=override)
                 row[idx] = button.model_copy(update={'text': override})
+
+
+def _apply_payment_method_order(keyboard: list[list[InlineKeyboardButton]]) -> None:
+    """Use saved provider order, preserving sub-option order and non-payment controls."""
+    from app.services.payment_method_config_service import get_display_sort_order
+
+    rows = [
+        (index, row)
+        for index, row in enumerate(keyboard)
+        if len(row) == 1 and _payment_callback_method(row[0].callback_data or '') not in ('', 'support')
+    ]
+
+    def key(row):
+        order = get_display_sort_order(_payment_callback_method(row[0].callback_data or ''))
+        return order is None, order if order is not None else 0
+
+    ordered = sorted((row for _, row in rows), key=key)
+    for (index, _), row in zip(rows, ordered, strict=True):
+        keyboard[index] = row
 
 
 def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
@@ -1882,20 +2020,10 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    text=texts.t('PAYMENT_SEVERPAY', f'💳 Банковская карта ({severpay_name})'),
+                    text=texts.t(
+                        'PAYMENT_SEVERPAY', texts.t('PAYMENT_BANK_CARD_PROVIDER').format(provider=severpay_name)
+                    ),
                     callback_data=_build_callback('severpay'),
-                )
-            ]
-        )
-        has_direct_payment_methods = True
-
-    if settings.is_paypear_enabled():
-        paypear_name = settings.get_paypear_display_name()
-        keyboard.append(
-            [
-                InlineKeyboardButton(
-                    text=texts.t('PAYMENT_PAYPEAR', f'💳 Оплата ({paypear_name})'),
-                    callback_data=_build_callback('paypear'),
                 )
             ]
         )
@@ -2141,7 +2269,10 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    text=texts.t('PAYMENT_LAVA_CARD', f'💳 {lava_card_name} - через {lava_name}'),
+                    text=texts.t(
+                        'PAYMENT_LAVA_CARD',
+                        texts.t('PAYMENT_CARD_VIA_PROVIDER').format(method=lava_card_name, provider=lava_name),
+                    ),
                     callback_data=_build_callback('lava_card'),
                 )
             ]
@@ -2154,7 +2285,10 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    text=texts.t('PAYMENT_LAVA_SBP', f'📱 {lava_sbp_name} - через {lava_name}'),
+                    text=texts.t(
+                        'PAYMENT_LAVA_SBP',
+                        texts.t('PAYMENT_SBP_VIA_PROVIDER').format(method=lava_sbp_name, provider=lava_name),
+                    ),
                     callback_data=_build_callback('lava_sbp'),
                 )
             ]
@@ -2168,6 +2302,17 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
                 InlineKeyboardButton(
                     text=texts.t('PAYMENT_LAVA', f'🌋 {lava_name}'),
                     callback_data=_build_callback('lava'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
+    if settings.is_cispay_crypto_enabled():
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=f'🪙 {settings.get_cispay_crypto_display_name()}',
+                    callback_data=_build_callback('cispay_crypto'),
                 )
             ]
         )
@@ -2209,6 +2354,139 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
         )
         has_direct_payment_methods = True
 
+    if settings.is_cashera_enabled():
+        cashera_name = settings.get_cashera_display_name()
+        if settings.CASHERA_INLINE_METHODS:
+            for method_code in settings.get_cashera_active_methods():
+                title = settings.get_cashera_method_display_title(method_code)
+                keyboard.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f'{title} ({cashera_name})',
+                            callback_data=_build_callback(f'cashera_m_{method_code}'),
+                        )
+                    ]
+                )
+        else:
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        text=texts.t('PAYMENT_CASHERA', f'💳 {cashera_name}'),
+                        callback_data=_build_callback('cashera'),
+                    )
+                ]
+            )
+        has_direct_payment_methods = True
+
+    if settings.is_anore_enabled():
+        for method in settings.get_anore_methods():
+            label = {'sbp': 'СБП', 'card': 'Карта', 'yoomoney': 'ЮMoney', 'crypto': 'Криптовалюта'}[method]
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        text=f'💳 {settings.get_anore_display_name()} — {label}',
+                        callback_data=_build_callback(f'anore_{method}'),
+                    )
+                ]
+            )
+        has_direct_payment_methods = True
+
+    if settings.is_payhot_enabled():
+        for method in settings.get_payhot_methods():
+            label = {
+                'sbp': 'СБП',
+                'card': 'Карта',
+                'sberpay': 'SberPay',
+                'applepay': 'Apple Pay',
+                'googlepay': 'Google Pay',
+                'crypto': 'Криптовалюта',
+            }[method]
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        text=f'💳 {settings.get_payhot_display_name()} — {label}',
+                        callback_data=_build_callback(f'payhot_{method}'),
+                    )
+                ]
+            )
+        has_direct_payment_methods = True
+
+    if settings.is_tabpay_card_enabled():
+        tabpay_card_name = settings.get_tabpay_card_display_name()
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('PAYMENT_TABPAY_CARD', f'💳 {tabpay_card_name}'),
+                    callback_data=_build_callback('tabpay_card'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
+    if settings.is_tabpay_sbp_enabled():
+        tabpay_sbp_name = settings.get_tabpay_sbp_display_name()
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('PAYMENT_TABPAY_SBP', f'📱 {tabpay_sbp_name}'),
+                    callback_data=_build_callback('tabpay_sbp'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
+    if settings.is_tabpay_enabled() and not settings.is_tabpay_card_enabled() and not settings.is_tabpay_sbp_enabled():
+        tabpay_name = settings.get_tabpay_display_name()
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('PAYMENT_TABPAY', f'💳 {tabpay_name}'),
+                    callback_data=_build_callback('tabpay'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
+    if settings.is_paritypay_card_enabled():
+        paritypay_card_name = settings.get_paritypay_card_display_name()
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('PAYMENT_PARITYPAY_CARD', f'💳 {paritypay_card_name}'),
+                    callback_data=_build_callback('paritypay_card'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
+    if settings.is_paritypay_sbp_enabled():
+        paritypay_sbp_name = settings.get_paritypay_sbp_display_name()
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('PAYMENT_PARITYPAY_SBP', f'📱 {paritypay_sbp_name}'),
+                    callback_data=_build_callback('paritypay_sbp'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
+    if (
+        settings.is_paritypay_enabled()
+        and not settings.is_paritypay_card_enabled()
+        and not settings.is_paritypay_sbp_enabled()
+    ):
+        paritypay_name = settings.get_paritypay_display_name()
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('PAYMENT_PARITYPAY', f'💳 {paritypay_name}'),
+                    callback_data=_build_callback('paritypay'),
+                )
+            ]
+        )
+        has_direct_payment_methods = True
+
     if settings.is_support_topup_enabled():
         keyboard.append(
             [
@@ -2240,7 +2518,8 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
 
     keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='menu_balance')])
 
-    _apply_payment_name_overrides(keyboard)
+    _apply_payment_name_overrides(keyboard, language)
+    _apply_payment_method_order(keyboard)
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
@@ -2304,6 +2583,18 @@ def get_referral_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMar
             )
         ],
     ]
+
+    # Кнопка появляется, только когда админ разрешил хотя бы одну из настроек:
+    # экран, на котором нечего менять, обещает влияние, которого нет.
+    if settings.is_referral_reward_kind_choice_enabled() or settings.is_referral_days_target_choice_enabled():
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('REFERRAL_REWARD_SETTINGS_BUTTON', '⚙️ Настройки наград'),
+                    callback_data='referral_reward_settings',
+                )
+            ]
+        )
 
     # Добавляем кнопку вывода, если включена
     if settings.is_referral_withdrawal_enabled():
@@ -2822,7 +3113,8 @@ def get_reset_traffic_confirm_keyboard(
         buttons.append(
             [
                 InlineKeyboardButton(
-                    text=f'✅ Сбросить за {settings.format_price(price_kopeks)}', callback_data='confirm_reset_traffic'
+                    text=texts.t('RESET_TRAFFIC_PRICE_BUTTON', '').format(price=settings.format_price(price_kopeks)),
+                    callback_data='confirm_reset_traffic',
                 )
             ]
         )
@@ -2908,7 +3200,7 @@ def get_manage_countries_keyboard(
             if days_left > 30:
                 price_text = f' ({discounted_per_month // 100}₽/мес × {days_left} дн. = {total_price // 100}₽)'
                 logger.info(
-                    '🔍 Сервер : ₽/мес × дн./30 = ₽ (скидка ₽)',
+                    '🔍 Стоимость сервера',
                     name=name,
                     discounted_per_month=discounted_per_month / 100,
                     days_left=days_left,
@@ -3326,6 +3618,7 @@ def get_updated_subscription_settings_keyboard(
     show_countries_management: bool = True,
     tariff=None,  # Тариф подписки (если есть - ограничиваем настройки)
     subscription=None,  # Подписка (для проверки суточной паузы)
+    is_legacy_subscription: bool = False,  # Старая подписка: без тарифа при включённых тарифах
 ) -> InlineKeyboardMarkup:
     from app.config import settings
 
@@ -3334,10 +3627,15 @@ def get_updated_subscription_settings_keyboard(
 
     # Если подписка на тарифе - отключаем страны, модем, трафик
     has_tariff = tariff is not None
+    # Классические докупки (страны, пакеты трафика, устройства по PRICE_PER_DEVICE)
+    # доступны только настоящей классической подписке. У старой подписки при
+    # включённых тарифах тарифа нет, но и классических цен для неё нет —
+    # единственный путь: перейти на тариф.
+    classic_addons_allowed = not has_tariff and not is_legacy_subscription
 
     # Для суточных тарифов кнопка паузы теперь в главном меню подписки
 
-    if show_countries_management and not has_tariff:
+    if show_countries_management and classic_addons_allowed:
         keyboard.append(
             [
                 InlineKeyboardButton(
@@ -3347,7 +3645,7 @@ def get_updated_subscription_settings_keyboard(
             ]
         )
 
-    if settings.is_traffic_selectable() and not has_tariff:
+    if settings.is_traffic_selectable() and classic_addons_allowed:
         keyboard.append(
             [
                 InlineKeyboardButton(
@@ -3377,7 +3675,7 @@ def get_updated_subscription_settings_keyboard(
                     )
                 ]
             )
-    elif settings.is_devices_selection_enabled():
+    elif classic_addons_allowed and settings.is_devices_selection_enabled():
         keyboard.append(
             [
                 InlineKeyboardButton(
@@ -3774,9 +4072,15 @@ def get_ticket_notification_keyboard(
     url_row: list[InlineKeyboardButton] = []
     if username:
         safe_username = username.lstrip('@')
-        url_row.append(InlineKeyboardButton(text='✉ ЛС', url=f'tg://resolve?domain={safe_username}'))
+        url_row.append(
+            InlineKeyboardButton(
+                text=get_texts(language).t('TICKET_DIRECT_MESSAGE_BUTTON'), url=f'tg://resolve?domain={safe_username}'
+            )
+        )
     if (tg_id := _coerce_tg_user_id(telegram_id)) is not None:
-        url_row.append(InlineKeyboardButton(text='👤 Профиль', url=f'tg://user?id={tg_id}'))
+        url_row.append(
+            InlineKeyboardButton(text=get_texts(language).t('TICKET_PROFILE_BUTTON'), url=f'tg://user?id={tg_id}')
+        )
     if url_row:
         keyboard.append(url_row)
 
@@ -3785,7 +4089,7 @@ def get_ticket_notification_keyboard(
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    text='👤 К пользователю',
+                    text=get_texts(language).t('TICKET_MANAGE_USER_BUTTON'),
                     callback_data=f'admin_user_manage_{user_id}_from_ticket_{ticket_id}',
                 )
             ]

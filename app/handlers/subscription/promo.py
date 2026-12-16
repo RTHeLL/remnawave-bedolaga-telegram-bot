@@ -21,6 +21,7 @@ from app.utils.pricing_utils import (
 from app.utils.promo_offer import (
     build_promo_offer_hint,
 )
+from app.utils.timezone import format_local_datetime
 
 from .common import _format_text_with_placeholders
 
@@ -193,7 +194,7 @@ async def claim_discount_offer(
             },
         )
 
-        expires_text = expires_at.strftime('%d.%m.%Y %H:%M') if expires_at else ''
+        expires_text = format_local_datetime(expires_at, '%d.%m.%Y %H:%M') if expires_at else ''
         success_message = texts.get(
             'TEST_ACCESS_ACTIVATED_MESSAGE',
             '🎉 Тестовые сервера подключены! Доступ активен до {expires_at}.',
@@ -266,7 +267,7 @@ async def claim_discount_offer(
         '🎉 Скидка {percent}% активирована! Она автоматически применится при следующей оплате.',
     )
 
-    expires_text = discount_expires_at.strftime('%d.%m.%Y %H:%M') if discount_expires_at else ''
+    expires_text = format_local_datetime(discount_expires_at, '%d.%m.%Y %H:%M') if discount_expires_at else ''
 
     format_values: dict[str, Any] = {'percent': discount_percent}
 
@@ -336,7 +337,10 @@ async def claim_discount_offer(
 
     success_message = _format_text_with_placeholders(success_template, format_values)
 
-    await callback.answer('✅ Скидка активирована!', show_alert=True)
+    await callback.answer(
+        texts.t('SUBSCRIPTION_UI_DISCOUNT_ACTIVATED', '✅ Скидка активирована!'),
+        show_alert=True,
+    )
 
     offer_type = None
     if isinstance(extra_data, dict):

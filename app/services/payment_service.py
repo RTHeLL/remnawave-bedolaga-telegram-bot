@@ -14,10 +14,12 @@ from app.config import settings
 from app.external.cryptobot import CryptoBotService
 from app.external.heleket import HeleketService
 from app.external.telegram_stars import TelegramStarsService
+from app.services.anore_service import anore_service
 from app.services.cloudpayments_service import CloudPaymentsService
 from app.services.mulenpay_service import MulenPayService
 from app.services.nalogo_service import NaloGoService
 from app.services.pal24_service import Pal24Service
+from app.services.payhot_service import payhot_service
 from app.services.payment import (
     CryptoBotPaymentMixin,
     HeleketPaymentMixin,
@@ -30,8 +32,10 @@ from app.services.payment import (
     WataPaymentMixin,
     YooKassaPaymentMixin,
 )
+from app.services.payment.anore import AnorePaymentMixin
 from app.services.payment.antilopay import AntilopayPaymentMixin
 from app.services.payment.aurapay import AuraPayPaymentMixin
+from app.services.payment.cashera import CasheraPaymentMixin
 from app.services.payment.cispay import CisPayPaymentMixin
 from app.services.payment.cloudpayments import CloudPaymentsPaymentMixin
 from app.services.payment.donut import DonutPaymentMixin
@@ -41,10 +45,13 @@ from app.services.payment.jupiter import JupiterPaymentMixin
 from app.services.payment.kassa_ai import KassaAiPaymentMixin
 from app.services.payment.lava import LavaPaymentMixin
 from app.services.payment.overpay import OverpayPaymentMixin
-from app.services.payment.paypear import PayPearPaymentMixin
+from app.services.payment.paritypay import ParityPayPaymentMixin
+from app.services.payment.payer_identity import resolve_guest_payer
+from app.services.payment.payhot import PayHotPaymentMixin
 from app.services.payment.riopay import RioPayPaymentMixin
 from app.services.payment.rollypay import RollyPayPaymentMixin
 from app.services.payment.severpay import SeverPayPaymentMixin
+from app.services.payment.tabpay import TabPayPaymentMixin
 from app.services.platega_service import PlategaService
 from app.services.wata_service import WataService
 from app.services.yookassa_service import YooKassaService
@@ -340,41 +347,6 @@ async def update_severpay_payment_status(*args, **kwargs):
 async def link_severpay_payment_to_transaction(*args, **kwargs):
     severpay_crud = import_module('app.database.crud.severpay')
     return await severpay_crud.link_severpay_payment_to_transaction(*args, **kwargs)
-
-
-async def create_paypear_payment(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.create_paypear_payment(*args, **kwargs)
-
-
-async def get_paypear_payment_by_order_id(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.get_paypear_payment_by_order_id(*args, **kwargs)
-
-
-async def get_paypear_payment_by_paypear_id(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.get_paypear_payment_by_paypear_id(*args, **kwargs)
-
-
-async def get_paypear_payment_by_id(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.get_paypear_payment_by_id(*args, **kwargs)
-
-
-async def get_paypear_payment_by_id_for_update(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.get_paypear_payment_by_id_for_update(*args, **kwargs)
-
-
-async def update_paypear_payment_status(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.update_paypear_payment_status(*args, **kwargs)
-
-
-async def link_paypear_payment_to_transaction(*args, **kwargs):
-    paypear_crud = import_module('app.database.crud.paypear')
-    return await paypear_crud.link_paypear_payment_to_transaction(*args, **kwargs)
 
 
 # --- RollyPay CRUD wrappers ---
@@ -698,6 +670,111 @@ async def link_cispay_payment_to_transaction(*args, **kwargs):
     return await cispay_crud.link_cispay_payment_to_transaction(*args, **kwargs)
 
 
+async def create_cashera_payment(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.create_cashera_payment(*args, **kwargs)
+
+
+async def get_cashera_payment_by_order_id(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.get_cashera_payment_by_order_id(*args, **kwargs)
+
+
+async def get_cashera_payment_by_invoice_id(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.get_cashera_payment_by_invoice_id(*args, **kwargs)
+
+
+async def get_cashera_payment_by_id(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.get_cashera_payment_by_id(*args, **kwargs)
+
+
+async def get_cashera_payment_by_id_for_update(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.get_cashera_payment_by_id_for_update(*args, **kwargs)
+
+
+async def update_cashera_payment_status(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.update_cashera_payment_status(*args, **kwargs)
+
+
+async def link_cashera_payment_to_transaction(*args, **kwargs):
+    cashera_crud = import_module('app.database.crud.cashera')
+    return await cashera_crud.link_cashera_payment_to_transaction(*args, **kwargs)
+
+
+async def create_tabpay_payment(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.create_tabpay_payment(*args, **kwargs)
+
+
+async def get_tabpay_payment_by_order_id(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.get_tabpay_payment_by_order_id(*args, **kwargs)
+
+
+async def get_tabpay_payment_by_invoice_id(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.get_tabpay_payment_by_invoice_id(*args, **kwargs)
+
+
+async def get_tabpay_payment_by_id(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.get_tabpay_payment_by_id(*args, **kwargs)
+
+
+async def get_tabpay_payment_by_id_for_update(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.get_tabpay_payment_by_id_for_update(*args, **kwargs)
+
+
+async def update_tabpay_payment_status(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.update_tabpay_payment_status(*args, **kwargs)
+
+
+async def link_tabpay_payment_to_transaction(*args, **kwargs):
+    tabpay_crud = import_module('app.database.crud.tabpay')
+    return await tabpay_crud.link_tabpay_payment_to_transaction(*args, **kwargs)
+
+
+async def create_paritypay_payment(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.create_paritypay_payment(*args, **kwargs)
+
+
+async def get_paritypay_payment_by_order_id(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.get_paritypay_payment_by_order_id(*args, **kwargs)
+
+
+async def get_paritypay_payment_by_invoice_id(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.get_paritypay_payment_by_invoice_id(*args, **kwargs)
+
+
+async def get_paritypay_payment_by_id(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.get_paritypay_payment_by_id(*args, **kwargs)
+
+
+async def get_paritypay_payment_by_id_for_update(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.get_paritypay_payment_by_id_for_update(*args, **kwargs)
+
+
+async def update_paritypay_payment_status(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.update_paritypay_payment_status(*args, **kwargs)
+
+
+async def link_paritypay_payment_to_transaction(*args, **kwargs):
+    paritypay_crud = import_module('app.database.crud.paritypay')
+    return await paritypay_crud.link_paritypay_payment_to_transaction(*args, **kwargs)
+
+
 # Mapping from model_name to getter function name for providers
 # where it differs from the standard get_{model_name}_payment_by_id pattern.
 _GETTER_OVERRIDES: dict[str, str] = {
@@ -743,7 +820,6 @@ class PaymentService(
     KassaAiPaymentMixin,
     RioPayPaymentMixin,
     SeverPayPaymentMixin,
-    PayPearPaymentMixin,
     RollyPayPaymentMixin,
     OverpayPaymentMixin,
     AuraPayPaymentMixin,
@@ -753,12 +829,19 @@ class PaymentService(
     DonutPaymentMixin,
     LavaPaymentMixin,
     CisPayPaymentMixin,
+    TabPayPaymentMixin,
+    AnorePaymentMixin,
+    PayHotPaymentMixin,
+    ParityPayPaymentMixin,
+    CasheraPaymentMixin,
 ):
     """Основной интерфейс платежей, делегирующий работу специализированным mixin-ам."""
 
     def __init__(self, bot: Bot | None = None) -> None:
         # Бот нужен для отправки уведомлений и создания звёздных инвойсов.
         self.bot = bot
+        self.anore_service = anore_service
+        self.payhot_service = payhot_service
         # Ниже инициализируем службы-обёртки только если соответствующий провайдер включён.
         self.yookassa_service = YooKassaService() if settings.is_yookassa_enabled() else None
         self.stars_service = TelegramStarsService(bot) if bot else None
@@ -815,6 +898,7 @@ class PaymentService(
         description: str,
         purchase_token: str,
         return_url: str,
+        payment_phone: str | None = None,
     ) -> dict[str, Any] | None:
         """Create a payment for a guest (unauthenticated) landing-page purchase.
 
@@ -966,6 +1050,7 @@ class PaymentService(
                 user_id=None,
                 amount_kopeks=amount_kopeks,
                 description=description,
+                client=(await resolve_guest_payer(db, purchase_token)).contact,
             )
             if result:
                 await _patch_guest_metadata(result['local_payment_id'], 'mulenpay')
@@ -1030,6 +1115,7 @@ class PaymentService(
                 language=settings.DEFAULT_LANGUAGE,
                 payment_method_code=method_code,
                 return_url=return_url,
+                payer=await resolve_guest_payer(db, purchase_token, for_platega=True),
             )
             if result:
                 await _patch_guest_metadata(result['local_payment_id'], 'platega')
@@ -1179,28 +1265,6 @@ class PaymentService(
                 }
             return None
 
-        # --- PayPear ----------------------------------------------------------
-        if _base == 'paypear':
-            if not settings.is_paypear_enabled():
-                logger.warning('PayPear is not enabled, cannot create guest payment')
-                return None
-
-            result = await self.create_paypear_payment(
-                db=db,
-                user_id=None,
-                amount_kopeks=amount_kopeks,
-                description=description,
-                return_url=return_url,
-            )
-            if result:
-                await _patch_guest_metadata(result['local_payment_id'], 'paypear')
-                return {
-                    'payment_url': result.get('payment_url'),
-                    'payment_id': result.get('paypear_id') or result.get('order_id'),
-                    'provider': 'paypear',
-                }
-            return None
-
         # --- RollyPay ---------------------------------------------------------
         if _base == 'rollypay':
             if not settings.is_rollypay_enabled():
@@ -1299,16 +1363,24 @@ class PaymentService(
                 logger.warning('Antilopay is not enabled, cannot create guest payment')
                 return None
 
+            from app.database.crud.landing import get_purchase_by_token
+
+            purchase = await get_purchase_by_token(db, purchase_token)
+            customer_email = purchase.contact_value if purchase and purchase.contact_type == 'email' else None
+            if not customer_email and purchase and purchase.buyer_user_id:
+                buyer = await get_user_by_id(db, purchase.buyer_user_id)
+                customer_email = buyer.email if buyer else None
             result = await self.create_antilopay_payment(
                 db=db,
                 user_id=None,
+                email=customer_email,
+                metadata=guest_metadata,
                 amount_kopeks=amount_kopeks,
                 description=description,
                 return_url=return_url,
                 payment_method_type=_option,
             )
             if result:
-                await _patch_guest_metadata(result['local_payment_id'], 'antilopay')
                 return {
                     'payment_url': result.get('payment_url'),
                     'payment_id': result.get('order_id'),
@@ -1398,13 +1470,125 @@ class PaymentService(
                 description=description,
                 return_url=return_url,
                 payment_method_type=_option,
+                metadata=guest_metadata,
             )
             if result:
-                await _patch_guest_metadata(result['local_payment_id'], 'cispay')
                 return {
                     'payment_url': result.get('payment_url'),
                     'payment_id': result.get('order_id'),
                     'provider': 'cispay',
+                }
+            return None
+
+        # --- Cashera ----------------------------------------------------------
+        if _base == 'cashera':
+            if not settings.is_cashera_enabled():
+                logger.warning('Cashera is not enabled, cannot create guest payment')
+                return None
+
+            # Под-опция — код метода Cashera; без неё — общая форма, метод выбирает покупатель.
+            method_code = _option if _option in settings.get_cashera_active_methods() else None
+            result = await self.create_cashera_payment(
+                db=db,
+                user_id=None,
+                amount_kopeks=amount_kopeks,
+                description=description,
+                return_url=return_url,
+                payment_method_code=method_code,
+            )
+            if result:
+                await _patch_guest_metadata(result['local_payment_id'], 'cashera')
+                return {
+                    'payment_url': result.get('payment_url'),
+                    'payment_id': result.get('order_id'),
+                    'provider': 'cashera',
+                }
+            return None
+
+        if _base == 'payhot':
+            if not settings.is_payhot_enabled():
+                return None
+            result = await self.create_payhot_payment(
+                db=db,
+                user_id=None,
+                amount_kopeks=amount_kopeks,
+                description=description,
+                return_url=return_url,
+                payment_method_type=_option,
+                metadata=guest_metadata,
+                payment_phone=payment_phone,
+            )
+            if result:
+                return {
+                    'payment_url': result.get('payment_url'),
+                    'payment_id': result.get('order_id'),
+                    'provider': 'payhot',
+                }
+            return None
+
+        if _base == 'anore':
+            if not settings.is_anore_enabled():
+                return None
+            result = await self.create_anore_payment(
+                db=db,
+                user_id=None,
+                amount_kopeks=amount_kopeks,
+                description=description,
+                return_url=return_url,
+                payment_method_type=_option,
+                metadata=guest_metadata,
+            )
+            if result:
+                return {
+                    'payment_url': result.get('payment_url'),
+                    'payment_id': result.get('order_id'),
+                    'provider': 'anore',
+                }
+            return None
+
+        # --- TabPay -----------------------------------------------------------
+        if _base == 'tabpay':
+            if not settings.is_tabpay_enabled():
+                logger.warning('TabPay is not enabled, cannot create guest payment')
+                return None
+
+            result = await self.create_tabpay_payment(
+                db=db,
+                user_id=None,
+                amount_kopeks=amount_kopeks,
+                description=description,
+                return_url=return_url,
+                payment_method_type=_option,
+            )
+            if result:
+                await _patch_guest_metadata(result['local_payment_id'], 'tabpay')
+                return {
+                    'payment_url': result.get('payment_url'),
+                    'payment_id': result.get('order_id'),
+                    'provider': 'tabpay',
+                }
+            return None
+
+        # --- ParityPay --------------------------------------------------------
+        if _base == 'paritypay':
+            if not settings.is_paritypay_enabled():
+                logger.warning('ParityPay is not enabled, cannot create guest payment')
+                return None
+
+            result = await self.create_paritypay_payment(
+                db=db,
+                user_id=None,
+                amount_kopeks=amount_kopeks,
+                description=description,
+                return_url=return_url,
+                payment_method_type=_option,
+            )
+            if result:
+                await _patch_guest_metadata(result['local_payment_id'], 'paritypay')
+                return {
+                    'payment_url': result.get('payment_url'),
+                    'payment_id': result.get('order_id'),
+                    'provider': 'paritypay',
                 }
             return None
 
@@ -1443,7 +1627,7 @@ class PaymentService(
                 logger.info(
                     'Created Stars invoice for guest purchase',
                     stars_amount=stars_amount,
-                    purchase_token_prefix=purchase_token[:5],
+                    token_length=len(purchase_token),
                 )
                 return {
                     'payment_url': invoice_url,
@@ -1459,6 +1643,6 @@ class PaymentService(
         logger.warning(
             'Guest payment requested for unsupported provider',
             payment_method=payment_method,
-            purchase_token_prefix=purchase_token[:5],
+            token_length=len(purchase_token),
         )
         return None

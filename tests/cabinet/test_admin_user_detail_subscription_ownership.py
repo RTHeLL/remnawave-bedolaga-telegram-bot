@@ -40,6 +40,7 @@ def _subscription(subscription_id: int, user_id: int, *, panel_id: int | None) -
         status='active',
         end_date=datetime.now(UTC) + timedelta(days=10),
         traffic_limit_gb=100,
+        traffic_accounting_mode='legacy',
         traffic_used_gb=1.5,
         device_limit=2,
     )
@@ -85,6 +86,17 @@ def ownership_boundary(monkeypatch, owned_subscription, foreign_subscription):
         get_owned_subscription,
     )
     monkeypatch.setattr('app.database.crud.user.get_user_by_id', AsyncMock(return_value=user))
+
+    async def lock_accounting(_db, subscription_id):
+        assert subscription_id == OWNED_ID, 'Accounting must not receive a foreign subscription'
+        return owned_subscription, False
+
+    async def prepare_accounting(_db, subscription):
+        assert subscription is owned_subscription, 'Accounting must use the ownership-checked row'
+        return subscription, None
+
+    monkeypatch.setattr('app.services.traffic_accounting_service.lock_accounting_subscription', lock_accounting)
+    monkeypatch.setattr('app.services.paid_traffic_reset_service.prepare_admin_tariff_accounting', prepare_accounting)
     return user
 
 
@@ -391,6 +403,9 @@ async def test_selected_sync_uses_only_selected_panel_id_when_legacy_mode_is_ena
     updated: list[int] = []
 
     class Api:
+        async def get_user_devices_all(self, panel_user_id):
+            return {'total': 0, 'devices': []}
+
         async def get_user_by_id(self, panel_user_id):
             looked_up.append(panel_user_id)
             return SimpleNamespace(id=panel_user_id)
@@ -416,7 +431,7 @@ async def test_selected_sync_uses_only_selected_panel_id_when_legacy_mode_is_ena
     monkeypatch.setattr(Settings, 'is_multi_tariff_enabled', lambda self: False)
     monkeypatch.setattr('app.services.remnawave_service.RemnaWaveService', Service)
     monkeypatch.setattr('app.services.grace_access_runtime.update_panel_user_grace_safe', update_panel_user)
-    monkeypatch.setattr('app.services.subscription_service.get_traffic_reset_strategy', lambda _tariff: 'NO_RESET')
+    monkeypatch.setattr('app.services.panel_sync.payload.get_traffic_reset_strategy', lambda _tariff: 'NO_RESET')
     monkeypatch.setattr('app.utils.subscription_utils.resolve_hwid_device_limit_for_payload', lambda _sub: None)
     user = SimpleNamespace(
         id=OWNER_ID,
@@ -602,3 +617,18 @@ async def test_subscription_actions_reject_foreign_or_absent_ids_before_mutation
     sync.assert_not_awaited()
     reset.assert_not_awaited()
     db.commit.assert_not_awaited()
+
+
+@pytest.fixture(autouse=True)
+def no_cispay_binding_in_legacy_unit_scenarios(monkeypatch):
+    """These scenarios have no CisPay consent; live-agreement guards use real PostgreSQL tests."""
+    from unittest.mock import AsyncMock
+
+    from app.services import cispay_recurrent_guard
+
+    monkeypatch.setattr(cispay_recurrent_guard, 'has_live_cispay', AsyncMock(return_value=False))
+    monkeypatch.setattr(cispay_recurrent_guard, 'has_conflicting_cispay', AsyncMock(return_value=False))
+    monkeypatch.setattr(cispay_recurrent_guard, 'require_no_cispay', AsyncMock())
+    from app.services import payhot_recurrent_guard
+
+    monkeypatch.setattr(payhot_recurrent_guard, 'has_live_payhot', AsyncMock(return_value=False))

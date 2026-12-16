@@ -4,17 +4,19 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 import structlog
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.database.crud.user import OAUTH_PROVIDER_COLUMNS, get_user_by_id
+from app.database.auth_methods import OAUTH_PROVIDER_COLUMNS, compute_auth_methods
+from app.database.crud.user import get_user_by_id, lock_user_for_update
 from app.database.models import (
     AccessPolicy,
     AdminAuditLog,
     AdminRole,
     AdvertisingCampaign,
     AdvertisingCampaignRegistration,
+    AnorePayment,
     BroadcastHistory,
     ButtonClickLog,
     CabinetRefreshToken,
@@ -31,12 +33,14 @@ from app.database.models import (
     Pal24Payment,
     PartnerApplication,
     PartnerStatus,
+    PayHotPayment,
     PinnedMessage,
     PlategaPayment,
     Poll,
     PollResponse,
     PromoCode,
     PromoCodeUse,
+    PromoGroup,
     PromoOfferLog,
     PromoOfferTemplate,
     ReferralContest,
@@ -67,6 +71,7 @@ from app.database.models import (
     YooKassaPayment,
 )
 from app.external.remnawave_api import RemnaWaveAPI
+from app.services.panel_sync import patch_panel_account
 
 
 logger = structlog.get_logger(__name__)
@@ -86,6 +91,8 @@ _PAYMENT_MODELS: tuple[type, ...] = (
     PlategaPayment,
     RioPayPayment,
     SeverPayPayment,
+    PayHotPayment,
+    AnorePayment,
     WataPayment,
     YooKassaPayment,
 )
@@ -99,17 +106,21 @@ _PARTNER_STATUS_PRIORITY: dict[str, int] = {
 }
 
 
-def compute_auth_methods(user: User) -> list[str]:
-    """Вычисляет список методов авторизации пользователя."""
-    methods: list[str] = []
-    if user.telegram_id:
-        methods.append('telegram')
-    if user.email and user.password_hash:
-        methods.append('email')
-    for provider, column in OAUTH_PROVIDER_COLUMNS.items():
-        if getattr(user, column, None):
-            methods.append(provider)
-    return methods
+async def _count_referrals(db: AsyncSession, user_id: int) -> int:
+    """Сколько людей пришло по реферальной ссылке аккаунта (User.referred_by_id)."""
+    result = await db.execute(select(func.count()).select_from(User).where(User.referred_by_id == user_id))
+    value = result.scalar()
+    return int(value) if isinstance(value, int) else 0
+
+
+async def _promo_group_priority(db: AsyncSession, group_id: int | None) -> int:
+    """Приоритет промогруппы по id; без группы — 0. Запросом, а не через relationship:
+    ленивая связь в async-сессии не загружается."""
+    if group_id is None:
+        return 0
+    result = await db.execute(select(PromoGroup.priority).where(PromoGroup.id == group_id))
+    value = result.scalar()
+    return int(value) if isinstance(value, int) else 0
 
 
 def _build_subscription_preview(sub: Subscription | None) -> dict[str, Any] | None:
@@ -206,7 +217,28 @@ async def _get_remnawave_api() -> AsyncIterator[RemnaWaveAPI]:
 
 
 async def _delete_remnawave_user_with_fallback(remnawave_id: int) -> None:
-    """Удаляет пользователя из RemnaWave. При неудаче — деактивирует как fallback."""
+    """Убирает лишний аккаунт из RemnaWave. При неудаче — деактивирует как fallback.
+
+    Что значит «убирает», решает ``REMNAWAVE_USER_DELETE_MODE``: при ``disable``
+    аккаунт слитого профиля только отключается — админ, запретивший удаление
+    аккаунтов панели, не ждёт исключения для мержа.
+    """
+    if settings.get_remnawave_user_delete_mode() != 'delete':
+        try:
+            async with _get_remnawave_api() as api:
+                await api.disable_user(remnawave_id)
+                logger.info(
+                    'RemnaWave пользователь деактивирован при мерже (режим disable)',
+                    remnawave_id=remnawave_id,
+                )
+        except Exception:
+            logger.warning(
+                'Не удалось деактивировать RemnaWave пользователя при мерже',
+                remnawave_id=remnawave_id,
+                exc_info=True,
+            )
+        return
+
     try:
         async with _get_remnawave_api() as api:
             # 3.0.0: DELETE отвечает 204/202 без тела, поля isDeleted больше нет —
@@ -279,7 +311,8 @@ async def _sync_transferred_subscriptions_to_panel(
         async with _get_remnawave_api() as api:
             for sub in subs_with_panel_id:
                 try:
-                    await api.update_user(
+                    await patch_panel_account(
+                        api,
                         user_id=sub.remnawave_id,
                         description=new_description,
                         telegram_id=primary.telegram_id,
@@ -306,6 +339,141 @@ async def _sync_transferred_subscriptions_to_panel(
             subscription_count=len(subs_with_panel_id),
             exc_info=True,
         )
+
+
+# Предел обхода реферальной цепочки при слиянии. Совпадает по смыслу с
+# MAX_REFERRAL_DEPTH в админской карте сети: страховка от порчи данных, а не
+# продуктовое ограничение.
+_MERGE_CHAIN_MAX_DEPTH = 50
+
+# Сколько пар (реферер, реферал) пересчитывать по уровню за одно слияние.
+# Слияния делает админ вручную и они редки, но выродившийся аккаунт с тысячами
+# рефералов не должен превращать слияние в многоминутную операцию.
+_MERGE_LEVEL_REPAIR_LIMIT = 500
+
+
+async def _break_referral_cycle_through(db: AsyncSession, primary: User) -> bool:
+    """Разорвать цикл, в который слияние могло замкнуть цепочку.
+
+    Секция 9 переводит рефералов secondary на primary. Если primary сам был
+    приглашён одним из них (X → secondary, primary → X), после перевода выходит
+    primary → X → primary. Проверок self-referral для этого мало: петля из двух
+    и более звеньев их не задевает.
+
+    Цикл не подвешивает начисления — обход цепочки в движке наград защищён
+    множеством посещённых, — но молча обрезает всю ветку до первого уровня:
+    уровни 2+ перестают платить, и никто об этом не узнает.
+
+    Рвётся ТОЛЬКО петля, проходящая через самого primary, — та, которую и создало
+    слияние. Петля выше по цепочке (B→C→B) к слиянию отношения не имеет: снять там
+    привязку primary значит уничтожить работающую связь с его законным реферером и
+    при этом оставить настоящую петлю нетронутой. Такие данные чинятся отдельно и
+    осознанно, а не побочным эффектом слияния аккаунтов.
+
+    Какое из двух звеньев резать в петле через primary, задаёт секция 9: рефералы
+    secondary становятся рефералами primary, значит связь «primary приглашён своим
+    же новым рефералом» и есть лишняя.
+
+    Флаш не нужен: перепривязка выше сделана ``update()``-запросами, которые уже
+    ушли в БД, а собственная привязка primary читается из Python-атрибута.
+    """
+    seen = {primary.id}
+    current_id = primary.referred_by_id
+    depth = 0
+
+    while current_id and depth < _MERGE_CHAIN_MAX_DEPTH:
+        if current_id == primary.id:
+            logger.warning(
+                'Слияние замкнуло реферальную цепочку в цикл, привязка primary снята',
+                primary_id=primary.id,
+            )
+            primary.referred_by_id = None
+            return True
+        if current_id in seen:
+            logger.warning(
+                'В реферальной цепочке выше primary есть цикл; слияние его не создавало и не чинит',
+                primary_id=primary.id,
+                repeated_id=current_id,
+            )
+            return False
+        seen.add(current_id)
+        result = await db.execute(select(User.referred_by_id).where(User.id == current_id))
+        current_id = result.scalar_one_or_none()
+        depth += 1
+
+    return False
+
+
+async def _repair_referral_levels(db: AsyncSession, primary: User) -> int:
+    """Привести ``level`` перенесённых начислений в соответствие с новой цепочкой.
+
+    Только для режима цепочки. В режиме рангов ``level`` означает не расстояние,
+    а ступень партнёра, и пересчитывать его по глубине нельзя — вызывающий это
+    и проверяет.
+
+    Уровень строки — это расстояние между реферером и рефералом на момент
+    начисления. Слияние это расстояние меняет: реферал уровня 2 у secondary может
+    стать прямым рефералом primary. Перенесённая строка при этом сохраняет
+    level=2, а ``count_level_payments`` для уровня 1 её не видит — и лимит
+    ``max_payments`` для этой пары начинается заново, то есть пара получает
+    оплату сверх настроенной.
+
+    Пересчитывается только то, что можно посчитать: глубина от реферала вверх до
+    primary. Если связь после слияния разорвана, уровень не трогаем — выдумывать
+    его хуже, чем оставить исторический.
+    """
+    pairs_result = await db.execute(
+        select(ReferralEarning.referral_id).where(ReferralEarning.user_id == primary.id).distinct()
+    )
+    referral_ids = [row[0] for row in pairs_result.all() if row[0] is not None]
+
+    if len(referral_ids) > _MERGE_LEVEL_REPAIR_LIMIT:
+        logger.warning(
+            'Слишком много пар для пересчёта уровней, пересчёт пропущен',
+            primary_id=primary.id,
+            pairs=len(referral_ids),
+        )
+        return 0
+
+    repaired = 0
+    for referral_id in referral_ids:
+        depth = await _distance_to_referrer(db, referral_id, primary.id)
+        if depth is None:
+            continue
+        result = await db.execute(
+            update(ReferralEarning)
+            .where(
+                ReferralEarning.user_id == primary.id,
+                ReferralEarning.referral_id == referral_id,
+                ReferralEarning.level != depth,
+            )
+            .values(level=depth)
+        )
+        repaired += result.rowcount or 0
+
+    if repaired:
+        logger.info('Уровни реферальных начислений пересчитаны после слияния', primary_id=primary.id, rows=repaired)
+    return repaired
+
+
+async def _distance_to_referrer(db: AsyncSession, referral_id: int, referrer_id: int) -> int | None:
+    """Сколько звеньев вверх от реферала до реферера. ``None`` — связи нет."""
+    seen = {referral_id}
+    current_id = referral_id
+    depth = 0
+
+    while depth < _MERGE_CHAIN_MAX_DEPTH:
+        result = await db.execute(select(User.referred_by_id).where(User.id == current_id))
+        parent_id = result.scalar_one_or_none()
+        if not parent_id or parent_id in seen:
+            return None
+        depth += 1
+        if parent_id == referrer_id:
+            return depth
+        seen.add(parent_id)
+        current_id = parent_id
+
+    return None
 
 
 async def _handle_subscription_merge(
@@ -484,11 +652,13 @@ async def _handle_subscription_merge(
             primary.remnawave_id = None
         # СБП-автопродление Platega удаляемой подписки отменяем ДО delete: CASCADE
         # снесёт локальную запись, и Platega продолжила бы списывать в никуда.
+        from app.services.cashera_recurring_cancel import cancel_cashera_recurring_for_subscription_safe
         from app.services.payment.lava import cancel_lava_recurring_for_subscription_safe
         from app.services.payment.platega import cancel_platega_recurring_for_subscription_safe
 
         await cancel_platega_recurring_for_subscription_safe(db, primary_sub.id, commit=False)
         await cancel_lava_recurring_for_subscription_safe(db, primary_sub.id, commit=False)
+        await cancel_cashera_recurring_for_subscription_safe(db, primary_sub.id, commit=False)
         # Явно удаляем subscription_servers перед подпиской (CASCADE настроен, но делаем явно для ясности)
         await db.execute(delete(SubscriptionServer).where(SubscriptionServer.subscription_id == primary_sub.id))
         # Удаляем запись подписки primary
@@ -516,11 +686,13 @@ async def _handle_subscription_merge(
             deferred_remnawave_deletions.append(secondary.remnawave_id)
             secondary.remnawave_id = None
         # СБП-автопродление Platega удаляемой подписки отменяем ДО delete (см. выше).
+        from app.services.cashera_recurring_cancel import cancel_cashera_recurring_for_subscription_safe
         from app.services.payment.lava import cancel_lava_recurring_for_subscription_safe
         from app.services.payment.platega import cancel_platega_recurring_for_subscription_safe
 
         await cancel_platega_recurring_for_subscription_safe(db, secondary_sub.id, commit=False)
         await cancel_lava_recurring_for_subscription_safe(db, secondary_sub.id, commit=False)
+        await cancel_cashera_recurring_for_subscription_safe(db, secondary_sub.id, commit=False)
         # Явно удаляем subscription_servers перед подпиской (CASCADE настроен, но делаем явно для ясности)
         await db.execute(delete(SubscriptionServer).where(SubscriptionServer.subscription_id == secondary_sub.id))
         # Удаляем запись подписки secondary
@@ -571,10 +743,17 @@ async def execute_merge(
 
     if not primary:
         raise ValueError(f'Основной пользователь (id={primary_user_id}) не найден')
-    if primary.status == UserStatus.DELETED.value:
-        raise ValueError(f'Основной пользователь (id={primary_user_id}) удалён')
     if not secondary:
         raise ValueError(f'Вторичный пользователь (id={secondary_user_id}) не найден')
+
+    # Refresh before transferring identity: with autoflush=False a later refresh
+    # discards pending login changes. Stable order prevents opposing merge locks.
+    if isinstance(primary, User):
+        for account in sorted((primary, secondary), key=lambda account: account.id):
+            await lock_user_for_update(db, account)
+
+    if primary.status == UserStatus.DELETED.value:
+        raise ValueError(f'Основной пользователь (id={primary_user_id}) удалён')
     if secondary.status == UserStatus.DELETED.value:
         raise ValueError(f'Вторичный пользователь (id={secondary_user_id}) уже удалён')
 
@@ -596,6 +775,11 @@ async def execute_merge(
     from app.services.grace_access_runtime import ensure_no_open_grace_for_users
 
     await ensure_no_open_grace_for_users(db, (primary_user_id, secondary_user_id))
+    from app.services.payhot_recurrent_guard import stage_payhot_owner_cancellation
+
+    # Consent belongs to the original payer, never silently move a bank mandate.
+    await stage_payhot_owner_cancellation(db, primary_user_id, reason='account_merge')
+    await stage_payhot_owner_cancellation(db, secondary_user_id, reason='account_merge')
 
     oauth_transfers: list[tuple[str, object]] = []
     for field in _OAUTH_FIELDS:
@@ -628,40 +812,55 @@ async def execute_merge(
             secondary_id=secondary.id,
         )
 
-    # 3. Перенос email + password (unique constraint на email — тот же паттерн)
-    if not primary.email and secondary.email:
+    # 3. Перенос email + password (unique constraint на email — тот же паттерн).
+    # Email у аккаунта один, поэтому остаётся тот, за которым стоит способ входа:
+    # пароль — осознанный логин, email от OAuth-провайдера — производный (сам вход
+    # через провайдера сохраняется по provider id). Раньше email с паролем
+    # поглощаемого аккаунта пропадал, стоило инициатору иметь любой email — хотя
+    # страница объединения обещает «все способы входа объединятся» (жалоба 2026-09-14).
+    # Источник подтверждения едет вместе с email: пустой источник считается доверенным
+    # для ADMIN_EMAILS, и терять его — значит доверять непроверенному адресу.
+    secondary_login_wins = bool(secondary.password_hash) and not primary.password_hash
+    if secondary.email and (not primary.email or secondary_login_wins):
+        replaced_email = primary.email
         transferred_email = secondary.email
         transferred_verified = secondary.email_verified
         transferred_verified_at = secondary.email_verified_at
+        transferred_source = getattr(secondary, 'email_verification_source', None)
         transferred_password_hash = secondary.password_hash
         # Очищаем на secondary и flush перед установкой на primary
         secondary.email = None
         secondary.email_verified = False
         secondary.email_verified_at = None
+        secondary.email_verification_source = None
         secondary.password_hash = None
         await db.flush()
         primary.email = transferred_email
         primary.email_verified = transferred_verified
         primary.email_verified_at = transferred_verified_at
+        primary.email_verification_source = transferred_source
         primary.password_hash = transferred_password_hash
+        if replaced_email:
+            # Хвосты, привязанные к вытесненному адресу: смена email и сброс пароля.
+            primary.email_change_new = None
+            primary.email_change_code = None
+            primary.email_change_expires = None
+            primary.password_reset_token = None
+            primary.password_reset_expires = None
         logger.info(
             'Перенесены email и пароль',
             primary_id=primary.id,
             secondary_id=secondary.id,
+            replaced_oauth_email=bool(replaced_email),
         )
+
+    # Рефералов считаем ДО переназначения цепочки (§9): после него они все у primary.
+    absorbed_referrals = await _count_referrals(db, secondary.id) if secondary.referral_code else 0
+    keep_absorbed_referral_code = absorbed_referrals > 0 and await _count_referrals(db, primary.id) == 0
 
     # 4. Суммируем баланс (включая отрицательный — долг не должен исчезать)
     transferred_kopeks = secondary.balance_kopeks
     if transferred_kopeks != 0:
-        from app.database.models import User as UserModel
-
-        if isinstance(primary, UserModel):
-            from app.database.crud.user import lock_user_for_update
-
-            primary = await lock_user_for_update(db, primary)
-            secondary = await lock_user_for_update(db, secondary)
-            # Re-read after lock in case concurrent payment changed it
-            transferred_kopeks = secondary.balance_kopeks
         primary.balance_kopeks += transferred_kopeks
         secondary.balance_kopeks = 0
         logger.info(
@@ -702,9 +901,33 @@ async def execute_merge(
     # 6. Переназначение транзакций
     await db.execute(update(Transaction).where(Transaction.user_id == secondary.id).values(user_id=primary.id))
 
+    # PayHot financial delivery is durable; transfer its account target in the
+    # same transaction as the invoice owner. Guest targets are purchase IDs.
+    from app.services.payhot_recurrent_guard import ordinary_payhot_invoice_condition
+
+    pending_payhot = await db.scalars(
+        select(PayHotPayment)
+        .where(
+            PayHotPayment.user_id == secondary.id,
+            ordinary_payhot_invoice_condition(),
+            PayHotPayment.is_paid.is_(True),
+            PayHotPayment.fulfillment_state['kind'].as_string() == 'topup',
+            PayHotPayment.fulfillment_state['state'].as_string() != 'done',
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for payment in pending_payhot:
+        state = dict(payment.fulfillment_state or {})
+        if state.get('target_id') == secondary.id:
+            payment.fulfillment_state = {**state, 'target_id': primary.id}
+
     # 7. Переназначение всех платёжных таблиц
     for payment_model in _PAYMENT_MODELS:
-        await db.execute(update(payment_model).where(payment_model.user_id == secondary.id).values(user_id=primary.id))
+        transfer = update(payment_model).where(payment_model.user_id == secondary.id)
+        if payment_model is PayHotPayment:
+            transfer = transfer.where(ordinary_payhot_invoice_condition())
+        await db.execute(transfer.values(user_id=primary.id))
 
     # 7b. Переназначение saved_payment_methods (FK без ondelete)
     await db.execute(
@@ -766,6 +989,16 @@ async def execute_merge(
     if primary.referred_by_id is None and secondary.referred_by_id is not None:
         if secondary.referred_by_id != primary.id:
             primary.referred_by_id = secondary.referred_by_id
+
+    # 9b. Петля из двух и более звеньев проверками на self-referral выше не ловится.
+    await _break_referral_cycle_through(db, primary)
+
+    # 9c. Уровень перенесённых начислений мог перестать соответствовать цепочке.
+    # Только в режиме цепочки: там level — расстояние, и слияние его меняет.
+    # В режиме рангов level это ступень партнёра, расстояние всегда 1, и пересчёт
+    # переписал бы ранг в единицу — обнулив вместе с ним и учёт лимита выплат.
+    if settings.is_referral_levels_scheme() and not settings.is_referral_tier_levels():
+        await _repair_referral_levels(db, primary)
 
     # 10. Переназначение withdrawal_requests
     await db.execute(
@@ -989,6 +1222,45 @@ async def execute_merge(
             value=primary.referral_commission_percent,
         )
 
+    # 13a. Реферальный код — один на аккаунт. Остаётся тот, по которому люди уже
+    # приходили: иначе разосланная ссылка поглощённого аккаунта умирает вместе с ним.
+    # Оба в ходу или оба без рефералов — остаётся код инициатора.
+    if keep_absorbed_referral_code:
+        transferred_code = secondary.referral_code
+        secondary.referral_code = None
+        await db.flush()  # unique constraint
+        primary.referral_code = transferred_code
+        logger.info(
+            'Перенесён реферальный код (по нему уже приходили люди)',
+            primary_id=primary.id,
+            secondary_id=secondary.id,
+            referrals=absorbed_referrals,
+        )
+
+    # 13b. Промогруппа — остаётся более высокая по приоритету: скидки не должны пропасть.
+    secondary_group_id = getattr(secondary, 'promo_group_id', None)
+    if secondary_group_id is not None:
+        primary_group_id = getattr(primary, 'promo_group_id', None)
+        secondary_priority = await _promo_group_priority(db, secondary_group_id)
+        primary_priority = await _promo_group_priority(db, primary_group_id)
+        if primary_group_id is None or secondary_priority > primary_priority:
+            primary.promo_group_id = secondary_group_id
+            logger.info(
+                'Перенесена промогруппа',
+                primary_id=primary.id,
+                secondary_id=secondary.id,
+                promo_group_id=secondary_group_id,
+            )
+
+    # 13c. Дата регистрации — самая ранняя: «история сохранится».
+    if secondary.created_at and (primary.created_at is None or secondary.created_at < primary.created_at):
+        primary.created_at = secondary.created_at
+
+    # 13d. Пустые поля профиля заполняем из поглощённого аккаунта; язык и заполненное не трогаем.
+    for field in ('username', 'first_name', 'last_name'):
+        if not getattr(primary, field, None) and getattr(secondary, field, None):
+            setattr(primary, field, getattr(secondary, field))
+
     # 14. Помечаем secondary как удалённый и очищаем ВСЕ unique constraint и FK поля
     # NOTE: In multi-tariff mode, all secondary subscriptions were already transferred to primary
     # in _handle_subscription_merge. Do NOT clear their remnawave_id — they are now primary's subs.
@@ -1002,6 +1274,7 @@ async def execute_merge(
     secondary.email = None
     secondary.email_verified = False
     secondary.email_verified_at = None
+    secondary.email_verification_source = None
     secondary.email_verification_token = None
     secondary.email_verification_expires = None
     secondary.email_change_new = None

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
+from app.localization.texts import get_texts
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.user_utils import format_referrer_info
 
@@ -482,20 +483,6 @@ class YooKassaPaymentMixin:
             except Exception as parse_error:
                 logger.error('Ошибка парсинга метаданных платежа', parse_error=parse_error)
 
-            invoice_message = payment_metadata.get('invoice_message') or {}
-            if getattr(self, 'bot', None):
-                chat_id = invoice_message.get('chat_id')
-                message_id = invoice_message.get('message_id')
-                if chat_id and message_id:
-                    try:
-                        await self.bot.delete_message(chat_id, message_id)
-                    except Exception as delete_error:  # pragma: no cover - depends on bot rights
-                        logger.warning(
-                            'Не удалось удалить сообщение YooKassa', message_id=message_id, delete_error=delete_error
-                        )
-                    else:
-                        payment_metadata.pop('invoice_message', None)
-
             processing_completed = bool(payment_metadata.get('processing_completed'))
 
             transaction = None
@@ -712,11 +699,16 @@ class YooKassaPaymentMixin:
                                         await self.bot.send_message(
                                             chat_id=user.telegram_id,
                                             text=(
-                                                f'🎉 <b>Пробная подписка активирована!</b>\n\n'
-                                                f'💳 Оплачено: {settings.format_price(payment.amount_kopeks)}\n'
-                                                f'📅 Период: {settings.TRIAL_DURATION_DAYS} дней\n'
-                                                f'📱 Устройств: {subscription.device_limit}\n\n'
-                                                f'Используйте меню для подключения к VPN.'
+                                                get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
+                                                .t(
+                                                    'PAYMENT_NOTICE_012',
+                                                    '🎉 <b>Пробная подписка активирована!</b>\n\n💳 Оплачено: {v0}\n📅 Период: {v1} дней\n📱 Устройств: {v2}\n\nИспользуйте меню для подключения к VPN.',
+                                                )
+                                                .format(
+                                                    v0=settings.format_price(payment.amount_kopeks),
+                                                    v1=settings.TRIAL_DURATION_DAYS,
+                                                    v2=subscription.device_limit,
+                                                )
                                             ),
                                             parse_mode='HTML',
                                         )
@@ -925,7 +917,9 @@ class YooKassaPaymentMixin:
                                     payment.amount_kopeks,
                                     user=None,  # Передаем None, чтобы _ensure_user_snapshot загрузил данные сам
                                     db=db,
-                                    payment_method_title='Банковская карта (YooKassa)',
+                                    payment_method_title=get_texts(
+                                        getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE
+                                    ).t('PAYMENT_NOTICE_011', 'Банковская карта (YooKassa)'),
                                 )
                                 logger.info('Уведомление пользователю о платеже отправлено успешно')
                             except Exception as error:
@@ -1022,29 +1016,42 @@ class YooKassaPaymentMixin:
 
                                         _t = await get_tariff_by_id(db, subscription.tariff_id)
                                         if _t:
-                                            tariff_line = f'\n📦 Тариф: «{_t.name}»'
+                                            tariff_line = (
+                                                get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
+                                                .t('PAYMENT_NOTICE_010', '\n📦 Тариф: «{v0}»')
+                                                .format(v0=_t.name)
+                                            )
                                     except Exception:
                                         pass
                                 success_message = (
-                                    f'✅ <b>Подписка успешно активирована!</b>\n\n'
-                                    f'📅 Период: {subscription_period} дней\n'
-                                    f'📱 Устройства: 1\n'
-                                    f'📊 Трафик: Безлимит\n'
-                                    f'💳 Оплата: {settings.format_price(payment.amount_kopeks)} (YooKassa)'
-                                    f'{tariff_line}\n\n'
-                                    f"🔗 Для подключения перейдите в раздел 'Моя подписка'"
+                                    get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
+                                    .t(
+                                        'PAYMENT_NOTICE_009',
+                                        "✅ <b>Подписка успешно активирована!</b>\n\n📅 Период: {v0} дней\n📱 Устройства: 1\n📊 Трафик: Безлимит\n💳 Оплата: {v1} (YooKassa){v2}\n\n🔗 Для подключения перейдите в раздел 'Моя подписка'",
+                                    )
+                                    .format(
+                                        v0=subscription_period,
+                                        v1=settings.format_price(payment.amount_kopeks),
+                                        v2=tariff_line,
+                                    )
                                 )
 
                                 keyboard = types.InlineKeyboardMarkup(
                                     inline_keyboard=[
                                         [
                                             types.InlineKeyboardButton(
-                                                text='📱 Моя подписка', callback_data='menu_subscription'
+                                                text=get_texts(
+                                                    getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE
+                                                ).t('MY_SUBSCRIPTION_BUTTON', '📱 Моя подписка'),
+                                                callback_data='menu_subscription',
                                             )
                                         ],
                                         [
                                             types.InlineKeyboardButton(
-                                                text='🏠 Главное меню', callback_data='back_to_menu'
+                                                text=get_texts(
+                                                    getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE
+                                                ).t('MAIN_MENU_BUTTON', '🏠 Главное меню'),
+                                                callback_data='back_to_menu',
                                             )
                                         ],
                                     ]
@@ -1128,7 +1135,7 @@ class YooKassaPaymentMixin:
                 )
 
             if critical_flow_completed and not processing_marked:
-                payment_metadata = await self._mark_yookassa_payment_processing_completed(
+                await self._mark_yookassa_payment_processing_completed(
                     db,
                     payment,
                     payment_metadata,
@@ -1163,6 +1170,20 @@ class YooKassaPaymentMixin:
                     telegram_user_id=user.telegram_id if user else None,
                     user_email=user.email if user else None,
                 )
+
+            # Optional Telegram cleanup follows committed credit and saved payment methods.
+            invoice_message = payment_metadata.get('invoice_message') or {}
+            if getattr(self, 'bot', None):
+                chat_id = invoice_message.get('chat_id')
+                message_id = invoice_message.get('message_id')
+                if chat_id and message_id:
+                    try:
+                        async with asyncio.timeout(5):
+                            await self.bot.delete_message(chat_id, message_id)
+                    except Exception as delete_error:  # pragma: no cover - depends on bot rights
+                        logger.warning(
+                            'Не удалось удалить сообщение YooKassa', message_id=message_id, delete_error=delete_error
+                        )
 
             return True
 
@@ -1415,23 +1436,14 @@ class YooKassaPaymentMixin:
             logger.warning('Webhook без payment id', webhook_event=event)
             return False
 
-        # Defence-in-depth cross-check: re-request the payment from the
-        # YooKassa API. YooKassa does NOT sign its webhooks (per the docs
-        # at https://yookassa.ru/developers/using-api/webhooks authenticity
-        # is verified either by sender IP or by re-requesting the object),
-        # so the incoming ``Signature`` header is NOT verifiable and the raw
-        # payload must never be trusted on its own.
-        #
-        # Two modes:
-        #   * IP gate ON (default): the request already passed the YooKassa
-        #     IP allowlist, so this API call is best-effort. Tight 8s budget;
-        #     on timeout/error we fall back to the payload status. This avoids
-        #     the incident where a mandatory 30s call serialised webhook
-        #     processing on the YK executor during API degradation.
-        #   * IP gate OFF (YOOKASSA_SKIP_IP_CHECK): there is no IP barrier, so
-        #     the API confirmation becomes MANDATORY (fail-closed) — see the
-        #     guard below. Without it a forged ``payment.succeeded`` for a
-        #     non-existent id would credit an attacker via the restore path.
+        # ЮKassa вебхуки не подписывает (https://yookassa.ru/developers/using-api/webhooks):
+        # подлинность подтверждается либо IP отправителя, либо повторным запросом объекта.
+        # Надёжность IP-гейта зависит от конфигурации прокси перед ботом, поэтому запрос
+        # платежа в API — ОБЯЗАТЕЛЬНЫЙ и fail-closed в любом режиме: без подтверждения
+        # тело запроса не используется ни для статуса, ни для восстановления записи.
+        # Нет ответа (404, таймаут, ошибка, нет клиента) → отказ и не-200, чтобы ЮKassa
+        # повторила настоящее уведомление позже. Бюджет 8 с: при деградации API
+        # длинный вызов сериализовал обработку вебхуков на исполнителе ЮKassa.
         remote_data: dict[str, Any] | None = None
         if getattr(self, 'yookassa_service', None):
             try:
@@ -1443,7 +1455,7 @@ class YooKassaPaymentMixin:
                 )
             except TimeoutError:
                 logger.warning(
-                    'YooKassa API не ответил за 8с при cross-check webhook — используем payload без подтверждения',
+                    'YooKassa API не ответил за 8с при подтверждении webhook — отказ, ЮKassa повторит уведомление',
                     yookassa_payment_id=yookassa_payment_id,
                     payload_status=event_object.get('status'),
                 )
@@ -1454,18 +1466,18 @@ class YooKassaPaymentMixin:
                     error=error,
                     exc_info=True,
                 )
+        else:
+            logger.error(
+                'YooKassa webhook получен, но клиент API YooKassa не сконфигурирован — подтвердить платёж нечем',
+                yookassa_payment_id=yookassa_payment_id,
+            )
 
-        # Fail-closed: with the IP allowlist disabled, the only proof of
-        # authenticity is the YooKassa API confirmation. No confirmation
-        # (404 / timeout / error → remote_data is None) means the payload
-        # cannot be trusted, so we refuse to process and return a non-200
-        # to make YooKassa retry the genuine notification later.
-        if settings.YOOKASSA_SKIP_IP_CHECK and remote_data is None:
+        if remote_data is None:
             logger.warning(
-                'YooKassa webhook отклонён: YOOKASSA_SKIP_IP_CHECK включён, но API YooKassa '
-                'не подтвердил платёж — fail-closed, начисление не выполнено',
+                'YooKassa webhook отклонён: API YooKassa не подтвердил платёж — fail-closed, начисление не выполнено',
                 yookassa_payment_id=yookassa_payment_id,
                 payload_status=event_object.get('status'),
+                ip_check_skipped=settings.YOOKASSA_SKIP_IP_CHECK,
             )
             return False
 

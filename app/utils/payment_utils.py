@@ -196,18 +196,6 @@ def get_available_payment_methods() -> list[dict[str, str]]:
             }
         )
 
-    if settings.is_paypear_enabled():
-        paypear_name = settings.get_paypear_display_name()
-        methods.append(
-            {
-                'id': 'paypear',
-                'name': paypear_name,
-                'icon': '💳',
-                'description': f'через {paypear_name}',
-                'callback': 'topup_paypear',
-            }
-        )
-
     if settings.is_rollypay_enabled():
         rollypay_name = settings.get_rollypay_display_name()
         methods.append(
@@ -313,6 +301,18 @@ def get_available_payment_methods() -> list[dict[str, str]]:
             }
         )
 
+    if settings.is_cispay_crypto_enabled():
+        name = settings.get_cispay_crypto_display_name()
+        methods.append(
+            {
+                'id': 'cispay_crypto',
+                'name': name,
+                'icon': '🪙',
+                'description': f'через {name}',
+                'callback': 'topup_cispay_crypto',
+            }
+        )
+
     if settings.is_cispay_sbp_enabled():
         sbp_name = settings.get_cispay_sbp_display_name()
         methods.append(
@@ -346,6 +346,133 @@ def get_available_payment_methods() -> list[dict[str, str]]:
                 'icon': '💳',
                 'description': f'через {cispay_name}',
                 'callback': 'topup_cispay',
+            }
+        )
+
+    if settings.is_cashera_enabled():
+        cashera_name = settings.get_cashera_display_name()
+        if settings.CASHERA_INLINE_METHODS:
+            for method_code in settings.get_cashera_active_methods():
+                info = settings.get_cashera_method_definitions().get(method_code, {})
+                methods.append(
+                    {
+                        'id': f'cashera_m_{method_code}',
+                        'name': info.get('name', method_code),
+                        'icon': info.get('title', '💳').split(' ', 1)[0] if info.get('title') else '💳',
+                        'description': f'через {cashera_name}',
+                        'callback': f'topup_cashera_m_{method_code}',
+                    }
+                )
+        else:
+            methods.append(
+                {
+                    'id': 'cashera',
+                    'name': cashera_name,
+                    'icon': '💳',
+                    'description': f'через {cashera_name}',
+                    'callback': 'topup_cashera',
+                }
+            )
+
+    if settings.is_anore_enabled():
+        for method in settings.get_anore_methods():
+            name = f'{settings.get_anore_display_name()} — { {"sbp": "СБП", "card": "Карта", "yoomoney": "ЮMoney", "crypto": "Криптовалюта"}[method] }'
+            methods.append(
+                {
+                    'id': f'anore_{method}',
+                    'name': name,
+                    'icon': '💳',
+                    'description': f'через {name}',
+                    'callback': f'topup_anore_{method}',
+                }
+            )
+
+    if settings.is_payhot_enabled():
+        for method in settings.get_payhot_methods():
+            name = f'{settings.get_payhot_display_name()} — { {"sbp": "СБП", "card": "Карта", "sberpay": "SberPay", "applepay": "Apple Pay", "googlepay": "Google Pay", "crypto": "Криптовалюта"}[method] }'
+            methods.append(
+                {
+                    'id': f'payhot_{method}',
+                    'name': name,
+                    'icon': '💳',
+                    'description': f'через {name}',
+                    'callback': f'topup_payhot_{method}',
+                }
+            )
+
+    if settings.is_tabpay_sbp_enabled():
+        sbp_name = settings.get_tabpay_sbp_display_name()
+        methods.append(
+            {
+                'id': 'tabpay_sbp',
+                'name': sbp_name,
+                'icon': '📱',
+                'description': f'через {sbp_name}',
+                'callback': 'topup_tabpay_sbp',
+            }
+        )
+
+    if settings.is_tabpay_card_enabled():
+        card_name = settings.get_tabpay_card_display_name()
+        methods.append(
+            {
+                'id': 'tabpay_card',
+                'name': card_name,
+                'icon': '💳',
+                'description': f'через {card_name}',
+                'callback': 'topup_tabpay_card',
+            }
+        )
+
+    if settings.is_tabpay_enabled() and not settings.is_tabpay_sbp_enabled() and not settings.is_tabpay_card_enabled():
+        tabpay_name = settings.get_tabpay_display_name()
+        methods.append(
+            {
+                'id': 'tabpay',
+                'name': tabpay_name,
+                'icon': '💳',
+                'description': f'через {tabpay_name}',
+                'callback': 'topup_tabpay',
+            }
+        )
+
+    if settings.is_paritypay_sbp_enabled():
+        sbp_name = settings.get_paritypay_sbp_display_name()
+        methods.append(
+            {
+                'id': 'paritypay_sbp',
+                'name': sbp_name,
+                'icon': '📱',
+                'description': f'через {sbp_name}',
+                'callback': 'topup_paritypay_sbp',
+            }
+        )
+
+    if settings.is_paritypay_card_enabled():
+        card_name = settings.get_paritypay_card_display_name()
+        methods.append(
+            {
+                'id': 'paritypay_card',
+                'name': card_name,
+                'icon': '💳',
+                'description': f'через {card_name}',
+                'callback': 'topup_paritypay_card',
+            }
+        )
+
+    if (
+        settings.is_paritypay_enabled()
+        and not settings.is_paritypay_sbp_enabled()
+        and not settings.is_paritypay_card_enabled()
+    ):
+        paritypay_name = settings.get_paritypay_display_name()
+        methods.append(
+            {
+                'id': 'paritypay',
+                'name': paritypay_name,
+                'icon': '💳',
+                'description': f'через {paritypay_name}',
+                'callback': 'topup_paritypay',
             }
         )
 
@@ -571,8 +698,6 @@ def is_payment_method_available(method_id: str) -> bool:
         return settings.is_riopay_enabled()
     if method_id == 'severpay':
         return settings.is_severpay_enabled()
-    if method_id == 'paypear':
-        return settings.is_paypear_enabled()
     if method_id == 'rollypay':
         return settings.is_rollypay_enabled()
     if method_id == 'overpay':
@@ -591,10 +716,38 @@ def is_payment_method_available(method_id: str) -> bool:
         return settings.is_lava_card_enabled()
     if method_id == 'cispay':
         return settings.is_cispay_enabled()
+    if method_id == 'cashera':
+        return settings.is_cashera_enabled()
+    if method_id.startswith('cashera_m_'):
+        return settings.is_cashera_enabled() and method_id.removeprefix('cashera_m_') in (
+            settings.get_cashera_active_methods()
+        )
     if method_id == 'cispay_sbp':
         return settings.is_cispay_sbp_enabled()
+    if method_id == 'cispay_crypto':
+        return settings.is_cispay_crypto_enabled()
     if method_id == 'cispay_card':
         return settings.is_cispay_card_enabled()
+    if method_id == 'payhot':
+        return settings.is_payhot_enabled()
+    if method_id.startswith('payhot_'):
+        return settings.is_payhot_enabled() and method_id[7:] in settings.get_payhot_methods()
+    if method_id == 'anore':
+        return settings.is_anore_enabled()
+    if method_id.startswith('anore_'):
+        return settings.is_anore_enabled() and method_id[6:] in settings.get_anore_methods()
+    if method_id == 'tabpay':
+        return settings.is_tabpay_enabled()
+    if method_id == 'tabpay_sbp':
+        return settings.is_tabpay_sbp_enabled()
+    if method_id == 'tabpay_card':
+        return settings.is_tabpay_card_enabled()
+    if method_id == 'paritypay':
+        return settings.is_paritypay_enabled()
+    if method_id == 'paritypay_sbp':
+        return settings.is_paritypay_sbp_enabled()
+    if method_id == 'paritypay_card':
+        return settings.is_paritypay_card_enabled()
     if method_id == 'etoplatezhi':
         return settings.is_etoplatezhi_enabled()
     if method_id == 'etoplatezhi_sbp':
@@ -633,7 +786,6 @@ def get_payment_method_status() -> dict[str, bool]:
         'kassa_ai': settings.is_kassa_ai_enabled(),
         'riopay': settings.is_riopay_enabled(),
         'severpay': settings.is_severpay_enabled(),
-        'paypear': settings.is_paypear_enabled(),
         'rollypay': settings.is_rollypay_enabled(),
         'overpay': settings.is_overpay_enabled(),
         'aurapay': settings.is_aurapay_enabled(),
@@ -685,8 +837,6 @@ def get_enabled_payment_methods_count() -> int:
     if settings.is_riopay_enabled():
         count += 1
     if settings.is_severpay_enabled():
-        count += 1
-    if settings.is_paypear_enabled():
         count += 1
     if settings.is_rollypay_enabled():
         count += 1

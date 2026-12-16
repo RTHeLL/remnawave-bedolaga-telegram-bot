@@ -116,12 +116,12 @@
 **Защита в коде:**
 ```python
 # ✅ Правильно
-logger.info(f"User {user_id} created subscription")
-logger.debug(f"Payment webhook received for order {order_id}")
+logger.info(f'User {user_id} created subscription')
+logger.debug(f'Payment webhook received for order {order_id}')
 
 # ❌ Неправильно
-logger.info(f"API key: {api_key}")
-logger.debug(f"Webhook payload: {webhook_data}")
+logger.info(f'API key: {api_key}')
+logger.debug(f'Webhook payload: {webhook_data}')
 ```
 
 ### 🌐 Сетевая безопасность
@@ -136,8 +136,11 @@ logger.debug(f"Webhook payload: {webhook_data}")
 # Открыть только необходимые порты
 ufw allow 80/tcp   # HTTP (redirect to HTTPS)
 ufw allow 443/tcp  # HTTPS
-ufw deny 8080/tcp  # Unified FastAPI сервер доступен только из внутренней сети
 ```
+
+⚠️ **Порт веб-API (`8080`) ufw не закрывает.** Docker публикует порт правилом DNAT в `nat/PREROUTING`, и дальше пакет идёт в контейнер через цепочку `FORWARD` (`DOCKER-USER`, `DOCKER-FORWARD`), а правила ufw стоят в `INPUT`. Правило `ufw deny 8080/tcp` видно в `ufw status`, но не срабатывает ни разу — порт остаётся открытым. Подробнее — [Docker and ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw).
+
+Поэтому порт закрывается адресом публикации: `docker-compose.yml` публикует его на `${WEB_API_BIND:-127.0.0.1}` — только для самого сервера. Reverse-proxy в docker-сети бота ходит к нему по имени сервиса (`bot:8080`), прокси на самом хосте — по `127.0.0.1:8080`. Проверка: `ss -tlnp | grep 8080` показывает `127.0.0.1`, а запрос к `http://<IP сервера>:8080/health` с другой машины не проходит.
 
 ### 📊 Мониторинг безопасности
 
@@ -162,45 +165,44 @@ ufw deny 8080/tcp  # Unified FastAPI сервер доступен только 
 # ✅ Правильно
 def validate_user_id(user_id: str) -> int:
     if not user_id.isdigit():
-        raise ValueError("Invalid user ID format")
+        raise ValueError('Invalid user ID format')
     uid = int(user_id)
     if uid <= 0:
-        raise ValueError("User ID must be positive")
+        raise ValueError('User ID must be positive')
     return uid
 
-# ❌ Неправильно  
+
+# ❌ Неправильно
 def get_user(user_id):
-    return session.execute(f"SELECT * FROM users WHERE id = {user_id}")
+    return session.execute(f'SELECT * FROM users WHERE id = {user_id}')
 ```
 
 **SQL Injection Prevention:**
 ```python
 # ✅ Правильно - используйте SQLAlchemy ORM
 async def get_user_subscriptions(user_id: int):
-    result = await session.execute(
-        select(Subscription).where(Subscription.user_id == user_id)
-    )
+    result = await session.execute(select(Subscription).where(Subscription.user_id == user_id))
     return result.scalars().all()
+
 
 # ❌ Неправильно - raw SQL без параметров
 async def get_user_subscriptions(user_id: int):
-    result = await session.execute(
-        f"SELECT * FROM subscriptions WHERE user_id = {user_id}"
-    )
+    result = await session.execute(f'SELECT * FROM subscriptions WHERE user_id = {user_id}')
 ```
 
 **API Keys Management:**
 ```python
 # ✅ Правильно
 class Config:
-    REMNAWAVE_API_KEY: str = os.getenv("REMNAWAVE_API_KEY", "")
-    
+    REMNAWAVE_API_KEY: str = os.getenv('REMNAWAVE_API_KEY', '')
+
     def validate_required_env(self):
         if not self.REMNAWAVE_API_KEY:
-            raise ValueError("REMNAWAVE_API_KEY is required")
+            raise ValueError('REMNAWAVE_API_KEY is required')
+
 
 # ❌ Неправильно
-API_KEY = "your_api_key_here"  # Никогда не хардкодьте ключи
+API_KEY = 'your_api_key_here'  # Никогда не хардкодьте ключи
 ```
 
 **Error Handling:**
@@ -209,12 +211,12 @@ API_KEY = "your_api_key_here"  # Никогда не хардкодьте клю
 try:
     result = await remnawave_api.create_subscription(data)
 except RemnaWaveAPIError as e:
-    logger.error(f"RemnaWave API error: {e}")
-    await message.answer("Временные проблемы с сервисом. Попробуйте позже.")
+    logger.error(f'RemnaWave API error: {e}')
+    await message.answer('Временные проблемы с сервисом. Попробуйте позже.')
 
 # ❌ Неправильно - раскрытие внутренних деталей
 except Exception as e:
-    await message.answer(f"Error: {str(e)}")
+    await message.answer(f'Error: {str(e)}')
 ```
 
 ### 🔍 Code Review Security Checklist

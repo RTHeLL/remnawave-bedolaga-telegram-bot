@@ -16,17 +16,33 @@ from app.database.database import AsyncSessionLocal
 from app.services.remnawave_service import RemnaWaveService
 from app.states import RegistrationStates
 from app.utils.check_reg_process import is_registration_process
+from app.utils.support_access import is_support_handler
 from app.utils.validators import sanitize_telegram_name
 
 
 logger = structlog.get_logger(__name__)
 
 
+def _is_blocked_non_admin(user: Any) -> bool:
+    """BLOCKED stops everyone except an account named in ADMIN_IDS/ADMIN_EMAILS.
+
+    Blocking such an account is refused at every write site, so a BLOCKED admin row can
+    only predate that guard — typically the broadcast auto-block after the owner muted
+    the bot. Honouring it here would lock the owner out of their own bot for good.
+    """
+    from app.database.models import UserStatus
+    from app.services.rbac_bootstrap_service import is_protected_from_blocking
+
+    return user.status == UserStatus.BLOCKED.value and not is_protected_from_blocking(user)
+
+
 async def _refresh_remnawave_description(remnawave_id: int, description: str, telegram_id: int) -> None:
     try:
+        from app.services.panel_sync import patch_panel_account
+
         remnawave_service = RemnaWaveService()
         async with remnawave_service.get_api_client() as api:
-            await api.update_user(user_id=remnawave_id, description=description)
+            await patch_panel_account(api, user_id=remnawave_id, description=description)
         logger.info('✅ [Middleware] Описание пользователя обновлено в RemnaWave', telegram_id=telegram_id)
     except Exception as remnawave_error:
         logger.error(
@@ -61,6 +77,14 @@ class AuthMiddleware(BaseMiddleware):
         async with AsyncSessionLocal() as db:
             try:
                 db_user = await get_user_by_telegram_id(db, user.id)
+
+                if is_support_handler(event, data, payment_only=True):
+                    # Read-only help is available to unknown/deleted/blocked payers.
+                    # Do not register or reactivate the account, or touch subscriptions.
+                    data['db'] = db
+                    data['db_user'] = db_user
+                    data['is_admin'] = False
+                    return await handler(event, data)
 
                 if not db_user:
                     state: FSMContext = data.get('state')
@@ -98,13 +122,22 @@ class AuthMiddleware(BaseMiddleware):
                     return None
                 from app.database.models import UserStatus
 
-                if db_user.status == UserStatus.BLOCKED.value:
+                if _is_blocked_non_admin(db_user):
                     if isinstance(event, Message):
                         await event.answer('🚫 Ваш аккаунт заблокирован администратором.')
                     elif isinstance(event, CallbackQuery):
                         await event.answer('🚫 Ваш аккаунт заблокирован администратором.', show_alert=True)
                     logger.info('🚫 Заблокированный пользователь попытался использовать бота', user_id=user.id)
                     return None
+
+                if db_user.status == UserStatus.BLOCKED.value:
+                    # Reached only by an env admin (the check above let them through).
+                    # Heal the stale row instead of just ignoring it, so the flag stops
+                    # suppressing their subscription reactivation and notifications too.
+                    db_user.status = UserStatus.ACTIVE.value
+                    db_user.updated_at = datetime.now(UTC)
+                    await db.commit()
+                    logger.info('♻️ Снят устаревший BLOCKED с аккаунта админа из env', user_id=user.id)
 
                 if db_user.status == UserStatus.DELETED.value:
                     state: FSMContext = data.get('state')

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import PromoCode, PromoCodeType, PromoCodeUse, User
+from app.utils.timezone import local_day_start
 
 
 logger = structlog.get_logger(__name__)
@@ -95,6 +96,20 @@ async def check_user_promocode_usage(db: AsyncSession, user_id: int, promocode_i
 
 async def create_promocode_use(db: AsyncSession, promocode_id: int, user_id: int) -> PromoCodeUse | None:
     from sqlalchemy.exc import IntegrityError
+
+    if db.get_bind().dialect.name == 'sqlite':
+        from sqlalchemy.dialects.sqlite import insert
+
+        # A SAVEPOINT before SQLite's first write can commit independently of
+        # the session transaction. INSERT starts the real transaction, while
+        # ON CONFLICT preserves duplicate handling without a nested commit.
+        result = await db.execute(
+            insert(PromoCodeUse)
+            .values(promocode_id=promocode_id, user_id=user_id, used_at=datetime.now(UTC))
+            .on_conflict_do_nothing(index_elements=['user_id', 'promocode_id'])
+            .returning(PromoCodeUse)
+        )
+        return result.scalar_one_or_none()
 
     promocode_use = PromoCodeUse(promocode_id=promocode_id, user_id=user_id, used_at=datetime.now(UTC))
 
@@ -227,7 +242,7 @@ async def get_promocode_statistics(db: AsyncSession, promocode_id: int) -> dict:
     )
     total_uses = total_uses_result.scalar()
 
-    today = datetime.now(UTC).date()
+    today = local_day_start()
     today_uses_result = await db.execute(
         select(func.count(PromoCodeUse.id)).where(
             and_(PromoCodeUse.promocode_id == promocode_id, PromoCodeUse.used_at >= today)

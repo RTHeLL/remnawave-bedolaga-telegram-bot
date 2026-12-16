@@ -41,9 +41,16 @@ from app.utils.pricing_utils import format_period_description
 from app.utils.promo_offer import (
     build_promo_offer_hint,
     build_test_access_hint,
+    get_user_active_promo_discount_percent,
 )
 from app.utils.rich_menu import try_edit_rich_main_menu
-from app.utils.telegram_html import html_to_telegram, info_page_faq_to_telegram, split_telegram_text
+from app.utils.subscription_time import local_days_until
+from app.utils.telegram_html import (
+    html_to_telegram,
+    info_page_faq_to_telegram,
+    split_telegram_text,
+    stored_html_to_telegram_pages,
+)
 from app.utils.timezone import format_local_datetime
 
 
@@ -169,30 +176,8 @@ def _build_group_discount_lines(group: PromoGroup, texts, language: str) -> list
     return lines
 
 
-async def show_main_menu(
-    callback: types.CallbackQuery,
-    db_user: User,
-    db: AsyncSession,
-    *,
-    skip_callback_answer: bool = False,
-):
-    if db_user is None:
-        # Пользователь не найден, используем язык по умолчанию
-        texts = get_texts(settings.DEFAULT_LANGUAGE)
-        await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
-            show_alert=True,
-        )
-        return
-
-    texts = get_texts(db_user.language)
-
-    db_user.last_activity = datetime.now(UTC)
-    await db.commit()
-
+async def build_main_menu_keyboard(db_user: User, db: AsyncSession):
+    """Клавиатура главного меню: show_main_menu, handle_back_to_menu и живое меню (live_menu_service)."""
     # Multi-tariff aware: check if user has ANY active subscription
     # 'limited' (traffic exhausted) subscriptions are still active for UI purposes
     _subs = getattr(db_user, 'subscriptions', None) or []
@@ -236,6 +221,34 @@ async def show_main_menu(
         has_saved_cart=has_saved_cart,
         custom_buttons=custom_buttons,
     )
+    return keyboard
+
+
+async def show_main_menu(
+    callback: types.CallbackQuery,
+    db_user: User,
+    db: AsyncSession,
+    *,
+    skip_callback_answer: bool = False,
+):
+    if db_user is None:
+        # Пользователь не найден, используем язык по умолчанию
+        texts = get_texts(settings.DEFAULT_LANGUAGE)
+        await callback.answer(
+            texts.t(
+                'USER_NOT_FOUND_ERROR',
+                'Ошибка: пользователь не найден.',
+            ),
+            show_alert=True,
+        )
+        return
+
+    texts = get_texts(db_user.language)
+
+    db_user.last_activity = datetime.now(UTC)
+    await db.commit()
+
+    keyboard = await build_main_menu_keyboard(db_user, db)
 
     if not await try_edit_rich_main_menu(callback, db_user, texts, db, keyboard):
         menu_text = await get_main_menu_text(db_user, texts, db)
@@ -304,7 +317,7 @@ async def show_service_rules(callback: types.CallbackQuery, db_user: User, db: A
 
     # Правила могут быть длиннее лимита Telegram (4096) — пагинация как у
     # политики конфиденциальности и оферты
-    pages = split_telegram_text(rules_text, max_length=3500) or ['']
+    pages = stored_html_to_telegram_pages(rules_text, max_length=3500) or ['']
     total_pages = len(pages)
     current_page = min(raw_page, total_pages)
 
@@ -669,7 +682,10 @@ async def show_faq_page(
         )
         return
 
-    content_pages = FaqService.split_content_into_pages(page.content)
+    # Через преобразователь: текст страницы редактируется как произвольный HTML,
+    # а Telegram знает восемь тегов. Один <p> из вставленной вёрстки — и вся
+    # страница перестаёт открываться с «Unsupported start tag».
+    content_pages = stored_html_to_telegram_pages(page.content, max_length=FaqService.MAX_PAGE_LENGTH)
 
     if not content_pages:
         await callback.answer(
@@ -803,7 +819,7 @@ async def show_privacy_policy(
         )
         return
 
-    pages = PrivacyPolicyService.split_content_into_pages(policy.content)
+    pages = stored_html_to_telegram_pages(policy.content, max_length=PrivacyPolicyService.MAX_PAGE_LENGTH)
 
     if not pages:
         await callback.answer(
@@ -927,7 +943,7 @@ async def show_public_offer(
         )
         return
 
-    pages = PublicOfferService.split_content_into_pages(offer.content)
+    pages = stored_html_to_telegram_pages(offer.content, max_length=PublicOfferService.MAX_PAGE_LENGTH)
 
     if not pages:
         await callback.answer(
@@ -1226,49 +1242,7 @@ async def handle_back_to_menu(callback: types.CallbackQuery, state: FSMContext, 
 
     texts = get_texts(db_user.language)
 
-    # Multi-tariff aware: check if user has ANY active subscription
-    # 'limited' (traffic exhausted) subscriptions are still active for UI purposes
-    _subs = getattr(db_user, 'subscriptions', None) or []
-    has_active_subscription = any(sub.is_active or getattr(sub, 'actual_status', None) == 'limited' for sub in _subs)
-    subscription_is_active = has_active_subscription
-
-    draft_exists = await has_subscription_checkout_draft(db_user.id)
-    show_resume_checkout = should_offer_checkout_resume(db_user, draft_exists)
-
-    # Проверяем наличие сохраненной корзины в Redis
-    try:
-        has_saved_cart = await user_cart_service.has_user_cart(db_user.id)
-    except Exception as e:
-        logger.error('Ошибка проверки сохраненной корзины для пользователя', db_user_id=db_user.id, error=e)
-        has_saved_cart = False
-
-    is_admin = settings.is_admin(db_user.telegram_id)
-    is_moderator = (not is_admin) and SupportSettingsService.is_moderator(db_user.telegram_id)
-
-    custom_buttons = []
-    if not settings.is_text_main_menu_mode():
-        custom_buttons = await MainMenuButtonService.get_buttons_for_user(
-            db,
-            is_admin=is_admin,
-            has_active_subscription=has_active_subscription,
-            subscription_is_active=subscription_is_active,
-        )
-
-    keyboard = await get_main_menu_keyboard_async(
-        db=db,
-        user=db_user,
-        language=db_user.language,
-        is_admin=is_admin,
-        is_moderator=is_moderator,
-        has_had_paid_subscription=db_user.has_had_paid_subscription,
-        has_active_subscription=has_active_subscription,
-        subscription_is_active=subscription_is_active,
-        balance_kopeks=db_user.balance_kopeks,
-        subscription=db_user.subscription,  # Uses primary subscription (multi-tariff compatible via property)
-        show_resume_checkout=show_resume_checkout,
-        has_saved_cart=has_saved_cart,
-        custom_buttons=custom_buttons,
-    )
+    keyboard = await build_main_menu_keyboard(db_user, db)
 
     if not await try_edit_rich_main_menu(callback, db_user, texts, db, keyboard):
         menu_text = await get_main_menu_text(db_user, texts, db)
@@ -1290,10 +1264,9 @@ def _get_subscription_status(user: User, texts, is_daily_tariff: bool = False) -
     actual_status = (subscription.actual_status or '').lower()
     end_date = getattr(subscription, 'end_date', None)
     end_date_text = format_local_datetime(end_date, '%d.%m.%Y') if end_date else None
-    days_left = 0
-
-    if subscription.end_date > current_time:
-        days_left = (subscription.end_date - current_time).days
+    # Календарные дни в зоне оператора: «завтра» = дата окончания завтра,
+    # а не «осталось меньше двух суток» (целая часть суток давала «завтра» при 1 д 23 ч).
+    days_left = local_days_until(subscription.end_date, current_time)
 
     if actual_status == 'pending':
         return texts.t('SUBSCRIPTION_NONE', '❌ Нет активной подписки')
@@ -1412,7 +1385,7 @@ async def _get_multi_tariff_status(user, texts, db: AsyncSession) -> tuple[str, 
         elif actual == 'limited':
             status_suffix = ' — лимит трафика'
         elif sub.end_date and sub.end_date > current_time:
-            days_left = (sub.end_date - current_time).days
+            days_left = local_days_until(sub.end_date, current_time)
             end_str = format_local_datetime(sub.end_date, '%d.%m.%Y')
             status_suffix = f' — до {end_str} ({days_left} дн.)'
         else:
@@ -1628,13 +1601,13 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
             # «не хватает 0.40 ₽» вместо обрезанного «0 ₽» от integer division.
             missing_label = texts.format_price(missing, round_kopeks=False)
             await callback.answer(
-                texts.t('INSUFFICIENT_FUNDS_DETAILED', f'❌ Недостаточно средств. Не хватает {missing_label}'),
+                texts.t('INSUFFICIENT_FUNDS_DETAILED').format(missing=missing_label),
                 show_alert=True,
             )
             return
     except Exception as e:
         logger.error('Ошибка расчёта стоимости при активации', error=e)
-        await callback.answer('❌ Ошибка расчёта стоимости', show_alert=True)
+        await callback.answer(texts.t('PURCHASE_PRICE_CALCULATION_ERROR'), show_alert=True)
         return
 
     try:
@@ -1655,9 +1628,8 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
 
             await callback.answer(
                 texts.t(
-                    'ACTIVATION_SUCCESS',
-                    f'✅ Подписка продлена на {best_period} дней за {pricing.final_total // 100} ₽!',
-                ),
+                    'SUBSCRIPTION_QUICK_RENEWED',
+                ).format(days=best_period, amount=pricing.final_total // 100),
                 show_alert=True,
             )
         else:
@@ -1672,7 +1644,7 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
                 consume_promo_offer=consume_promo,
             )
             if not success:
-                await callback.answer('❌ Недостаточно средств', show_alert=True)
+                await callback.answer(texts.t('TARIFF_PURCHASE_INSUFFICIENT_FUNDS'), show_alert=True)
                 return
 
             # Создание новой подписки
@@ -1700,9 +1672,7 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
             )
 
             await callback.answer(
-                texts.t(
-                    'ACTIVATION_SUCCESS', f'✅ Подписка активирована на {best_period} дней за {best_price // 100} ₽!'
-                ),
+                texts.t('SUBSCRIPTION_QUICK_ACTIVATED').format(days=best_period, amount=best_price // 100),
                 show_alert=True,
             )
 

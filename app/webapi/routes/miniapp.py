@@ -36,6 +36,8 @@ from app.database.crud.subscription import (
     add_subscription_servers,
     create_trial_subscription,
     extend_subscription,
+    get_active_subscriptions_by_user_id,
+    get_subscription_by_user_id,
     remove_subscription_servers,
     update_subscription_autopay,
 )
@@ -57,12 +59,14 @@ from app.database.models import (
 )
 from app.services.faq_service import FaqService
 from app.services.maintenance_service import maintenance_service
+from app.services.payment_method_config_service import get_anore_checkout_policy, get_payhot_checkout_policy
 from app.services.payment_service import PaymentService, get_wata_payment_by_link_id
 from app.services.pricing_engine import PricingEngine
 from app.services.privacy_policy_service import PrivacyPolicyService
 from app.services.promo_offer_service import promo_offer_service
 from app.services.promocode_service import PromoCodeService
 from app.services.public_offer_service import PublicOfferService
+from app.services.referral_reward_service import format_reward_total
 from app.services.remnawave_service import (
     RemnaWaveConfigurationError,
     RemnaWaveService,
@@ -82,6 +86,8 @@ from app.services.subscription_renewal_service import (
     with_admin_notification_service,
 )
 from app.services.subscription_service import SubscriptionService
+from app.services.tariff_switch_policy import remaining_days_for_switch, should_reset_used_traffic
+from app.services.traffic_reset_policy import should_reset_traffic_on_tariff_purchase
 from app.services.trial_activation_service import (
     TrialPaymentChargeFailed,
     TrialPaymentInsufficientFunds,
@@ -91,6 +97,7 @@ from app.services.trial_activation_service import (
     rollback_trial_subscription_activation,
 )
 from app.services.tribute_service import TributeService
+from app.services.user_action_log_service import mark_user_seen, schedule_miniapp_action_log
 from app.utils.currency_converter import currency_converter
 from app.utils.pricing_utils import (
     apply_percentage_discount,
@@ -99,7 +106,8 @@ from app.utils.pricing_utils import (
     format_period_description,
 )
 from app.utils.promo_offer import get_user_active_promo_discount_percent
-from app.utils.subscription_utils import get_happ_cryptolink_redirect_link
+from app.utils.subscription_time import days_left_rounded_up
+from app.utils.subscription_utils import get_happ_cryptolink_redirect_link, resolve_tariff_renewal_device_limit
 from app.utils.telegram_webapp import (
     TelegramWebAppAuthError,
     parse_webapp_init_data,
@@ -658,11 +666,11 @@ async def get_maintenance_status(
     payload: MiniAppSubscriptionRequest,
     db: AsyncSession = Depends(get_db_session),
 ) -> MiniAppMaintenanceStatusResponse:
-    _, _ = await _resolve_user_from_init_data(db, payload.init_data)
+    user, _ = await _resolve_user_from_init_data(db, payload.init_data)
     status_info = maintenance_service.get_status_info()
     return MiniAppMaintenanceStatusResponse(
         is_active=bool(status_info.get('is_active')),
-        message=maintenance_service.get_maintenance_message(),
+        message=maintenance_service.get_maintenance_message(user.language),
         reason=status_info.get('reason'),
     )
 
@@ -675,7 +683,7 @@ async def get_payment_methods(
     payload: MiniAppPaymentMethodsRequest,
     db: AsyncSession = Depends(get_db_session),
 ) -> MiniAppPaymentMethodsResponse:
-    _, _ = await _resolve_user_from_init_data(db, payload.init_data)
+    user, _ = await _resolve_user_from_init_data(db, payload.init_data)
 
     methods: list[MiniAppPaymentMethod] = []
 
@@ -769,6 +777,39 @@ async def get_payment_methods(
             )
         )
 
+    anore_policy = await get_anore_checkout_policy(db, user)
+    if anore_policy:
+        methods.append(
+            MiniAppPaymentMethod(
+                id='anore',
+                icon='💳',
+                requires_amount=True,
+                currency='RUB',
+                min_amount_kopeks=anore_policy['min_amount_kopeks'],
+                max_amount_kopeks=anore_policy['max_amount_kopeks'],
+                integration_type=MiniAppPaymentIntegrationType.REDIRECT,
+                options=[
+                    MiniAppPaymentOption(id=option['id'], title=option['name']) for option in anore_policy['options']
+                ],
+            )
+        )
+
+    payhot_policy = await get_payhot_checkout_policy(db, user)
+    if payhot_policy:
+        methods.append(
+            MiniAppPaymentMethod(
+                id='payhot',
+                icon='💳',
+                requires_amount=True,
+                currency='RUB',
+                min_amount_kopeks=payhot_policy['min_amount_kopeks'],
+                max_amount_kopeks=payhot_policy['max_amount_kopeks'],
+                integration_type=MiniAppPaymentIntegrationType.REDIRECT,
+                options=[
+                    MiniAppPaymentOption(id=option['id'], title=option['name']) for option in payhot_policy['options']
+                ],
+            )
+        )
     if settings.is_wata_enabled():
         methods.append(
             MiniAppPaymentMethod(
@@ -888,6 +929,8 @@ async def get_payment_methods(
         'pal24': 7,
         'platega': 8,
         'wata': 9,
+        'payhot': 10,
+        'anore': 10,
         'cryptobot': 10,
         'heleket': 11,
         'tribute': 12,
@@ -948,6 +991,7 @@ async def create_payment_link(
         try:
             payment_service = PaymentService(bot)
             invoice_link = await payment_service.create_stars_invoice(
+                language=getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE,
                 amount_kopeks=amount_kopeks,
                 description=settings.get_balance_payment_description(
                     amount_kopeks, telegram_user_id=user.telegram_id, user_db_id=user.id
@@ -1127,6 +1171,95 @@ async def create_payment_link(
                 'correlation_id': result.get('correlation_id'),
                 'selected_option': str(method_code),
                 'payload': result.get('payload'),
+                'requested_at': _current_request_timestamp(),
+            },
+        )
+
+    if method == 'payhot':
+        payhot_policy = await get_payhot_checkout_policy(db, user)
+        if payhot_policy is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Payment method is unavailable')
+        if amount_kopeks is None or amount_kopeks <= 0:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Amount must be positive')
+        if amount_kopeks < payhot_policy['min_amount_kopeks']:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Amount is below minimum')
+        if amount_kopeks > payhot_policy['max_amount_kopeks']:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Amount exceeds maximum')
+
+        if payload.payment_option and payload.payment_option not in {
+            option['id'] for option in payhot_policy['options']
+        }:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Payment option is unavailable')
+        payment_service = PaymentService()
+        result = await payment_service.create_payhot_payment(
+            payment_phone=payload.payment_phone,
+            db=db,
+            user_id=user.id,
+            amount_kopeks=amount_kopeks,
+            description=settings.get_balance_payment_description(
+                amount_kopeks, telegram_user_id=user.telegram_id, user_db_id=user.id
+            ),
+            language=user.language,
+            payment_method_type=payload.payment_option,
+        )
+        payment_url = result.get('payment_url') if result else None
+        if not result or not payment_url:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail='Failed to create payment')
+
+        return MiniAppPaymentCreateResponse(
+            method=method,
+            payment_url=payment_url,
+            amount_kopeks=amount_kopeks,
+            extra={
+                'local_payment_id': result.get('local_payment_id'),
+                'invoice_id': result.get('payment_id'),
+                'payment_id': result.get('payment_id'),
+                'status': result.get('status'),
+                'order_id': result.get('order_id'),
+                'requested_at': _current_request_timestamp(),
+            },
+        )
+
+    if method == 'anore':
+        anore_policy = await get_anore_checkout_policy(db, user)
+        if anore_policy is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Payment method is unavailable')
+        if amount_kopeks is None or amount_kopeks <= 0:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Amount must be positive')
+        if amount_kopeks < anore_policy['min_amount_kopeks']:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Amount is below minimum')
+        if amount_kopeks > anore_policy['max_amount_kopeks']:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Amount exceeds maximum')
+
+        if payload.payment_option and payload.payment_option not in {
+            option['id'] for option in anore_policy['options']
+        }:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Payment option is unavailable')
+        payment_service = PaymentService()
+        result = await payment_service.create_anore_payment(
+            db=db,
+            user_id=user.id,
+            amount_kopeks=amount_kopeks,
+            description=settings.get_balance_payment_description(
+                amount_kopeks, telegram_user_id=user.telegram_id, user_db_id=user.id
+            ),
+            language=user.language,
+            payment_method_type=payload.payment_option,
+        )
+        payment_url = result.get('payment_url') if result else None
+        if not result or not payment_url:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail='Failed to create payment')
+
+        return MiniAppPaymentCreateResponse(
+            method=method,
+            payment_url=payment_url,
+            amount_kopeks=amount_kopeks,
+            extra={
+                'local_payment_id': result.get('local_payment_id'),
+                'invoice_id': result.get('payment_id'),
+                'payment_id': result.get('payment_id'),
+                'status': result.get('status'),
+                'order_id': result.get('order_id'),
                 'requested_at': _current_request_timestamp(),
             },
         )
@@ -1525,6 +1658,11 @@ async def _resolve_payment_status_entry(
         return await _resolve_mulenpay_payment_status(payment_service, db, user, query)
     if method == 'platega':
         return await _resolve_platega_payment_status(payment_service, db, user, query)
+    if method == 'payhot':
+        return await _resolve_payhot_payment_status(payment_service, db, user, query)
+
+    if method == 'anore':
+        return await _resolve_anore_payment_status(payment_service, db, user, query)
     if method == 'wata':
         return await _resolve_wata_payment_status(payment_service, db, user, query)
     if method == 'pal24':
@@ -2931,6 +3069,39 @@ async def _build_referral_info(
         get_effective_referral_commission_percent(user) if user else referral_settings.get('commission_percent') or 0
     )
 
+    # Под многоуровневой схемой плоские поля выше не управляют ни одним начислением.
+    # Описание берётся из того же источника, что и расчёт, — иначе миниапп обещает
+    # проценты и бонусы, которых бот не платит.
+    level_descriptions: list[str] = []
+    referee_bonus: str | None = None
+    tier_progress = None
+    if settings.is_referral_levels_scheme():
+        # Без имён тарифов строка «7 дн. подписки» умалчивает, в какой тариф эти
+        # дни лягут, — в боте и кабинете тариф называется, а миниапп его терял.
+        from app.database.models import Tariff
+        from app.services.referral_reward_service import (
+            ReferralRewardLevelService,
+            describe_active_levels,
+            describe_referee_bonus,
+            resolve_tier_progress,
+        )
+
+        configs = await ReferralRewardLevelService.get_all(db)
+        tariff_ids = {cfg.referrer_tariff_id for cfg in configs.values() if cfg.referrer_tariff_id}
+        tariff_ids |= {cfg.referee_tariff_id for cfg in configs.values() if cfg.referee_tariff_id}
+        tariff_names: dict[int, str] = {}
+        if tariff_ids:
+            rows = await db.execute(select(Tariff.id, Tariff.name).where(Tariff.id.in_(tariff_ids)))
+            tariff_names = {row.id: row.name for row in rows.all()}
+
+        level_descriptions = await describe_active_levels(
+            db, tariff_names=tariff_names, language=user.language, viewer=user
+        )
+        referee_bonus = await describe_referee_bonus(
+            db, tariff_names=tariff_names, language=user.language, referrer=user
+        )
+        tier_progress = await resolve_tier_progress(db, user)
+
     terms = MiniAppReferralTerms(
         minimum_topup_kopeks=minimum_topup_kopeks,
         minimum_topup_label=settings.format_price(minimum_topup_kopeks),
@@ -2939,6 +3110,13 @@ async def _build_referral_info(
         inviter_bonus_kopeks=inviter_bonus_kopeks,
         inviter_bonus_label=settings.format_price(inviter_bonus_kopeks),
         commission_percent=commission_percent,
+        scheme='levels' if settings.is_referral_levels_scheme() else 'legacy',
+        level_descriptions=level_descriptions,
+        referee_bonus_description=referee_bonus,
+        levels_mode=settings.get_referral_levels_mode() if settings.is_referral_levels_scheme() else 'chain',
+        tier_current_level=tier_progress.current_level if tier_progress else None,
+        tier_next_level=tier_progress.next_level if tier_progress else None,
+        tier_next_remaining=tier_progress.next_remaining if tier_progress else 0,
     )
 
     summary = await get_user_referral_summary(db, user.id)
@@ -2954,18 +3132,28 @@ async def _build_referral_info(
             paid_referrals_count=int(summary.get('paid_referrals_count') or 0),
             active_referrals_count=int(summary.get('active_referrals_count') or 0),
             total_earned_kopeks=total_earned_kopeks,
-            total_earned_label=settings.format_price(total_earned_kopeks),
+            total_earned_label=format_reward_total(
+                total_earned_kopeks, int(summary.get('total_earned_days') or 0), user.language
+            ),
+            total_earned_days=int(summary.get('total_earned_days') or 0),
             month_earned_kopeks=month_earned_kopeks,
-            month_earned_label=settings.format_price(month_earned_kopeks),
+            month_earned_label=format_reward_total(
+                month_earned_kopeks, int(summary.get('month_earned_days') or 0), user.language
+            ),
+            month_earned_days=int(summary.get('month_earned_days') or 0),
             conversion_rate=float(summary.get('conversion_rate') or 0.0),
         )
 
         for earning in summary.get('recent_earnings', []) or []:
             amount = int(earning.get('amount_kopeks') or 0)
+            earned_days = int(earning.get('days_granted') or 0)
             recent_earnings.append(
                 MiniAppReferralRecentEarning(
                     amount_kopeks=amount,
-                    amount_label=settings.format_price(amount),
+                    amount_label=format_reward_total(amount, earned_days, user.language),
+                    days_granted=earned_days,
+                    reward_type=str(earning.get('reward_type') or 'money'),
+                    level=int(earning.get('level') or 1),
                     reason=earning.get('reason'),
                     referral_name=earning.get('referral_name'),
                     created_at=earning.get('created_at'),
@@ -2977,6 +3165,7 @@ async def _build_referral_info(
     if detailed:
         for item in detailed.get('referrals', []) or []:
             total_earned = int(item.get('total_earned_kopeks') or 0)
+            item_days = int(item.get('days_earned') or 0)
             balance = int(item.get('balance_kopeks') or 0)
             referral_items.append(
                 MiniAppReferralItem(
@@ -2990,7 +3179,8 @@ async def _build_referral_info(
                     balance_kopeks=balance,
                     balance_label=settings.format_price(balance),
                     total_earned_kopeks=total_earned,
-                    total_earned_label=settings.format_price(total_earned),
+                    total_earned_days=item_days,
+                    total_earned_label=format_reward_total(total_earned, item_days, user.language),
                     topups_count=int(item.get('topups_count') or 0),
                     days_since_registration=item.get('days_since_registration'),
                     days_since_activity=item.get('days_since_activity'),
@@ -3265,7 +3455,7 @@ async def get_subscription_details(
                 raw_content = (page.content or '').strip()
                 if not raw_content:
                     continue
-                if not re.sub(r'<[^>]+>', '', raw_content).strip():
+                if not re.sub(r'<[^<>]+>', '', raw_content).strip():
                     continue
                 faq_items.append(
                     MiniAppFaqItem(
@@ -3404,16 +3594,7 @@ async def get_subscription_details(
             is_daily_tariff = True
             is_daily_paused = getattr(subscription, 'is_daily_paused', False)
             daily_tariff_name = tariff.name
-            daily_price_kopeks = getattr(tariff, 'daily_price_kopeks', 0)
-            # Применяем скидку промогруппы + promo-offer для отображения
-            if daily_price_kopeks > 0:
-                _promo_group = user.get_primary_promo_group() if hasattr(user, 'get_primary_promo_group') else None
-                _group_pct = _promo_group.get_discount_percent('period', 1) if _promo_group else 0
-                _offer_pct = get_user_active_promo_discount_percent(user) if user else 0
-                if _group_pct > 0 or _offer_pct > 0:
-                    daily_price_kopeks, _, _ = PricingEngine.apply_stacked_discounts(
-                        daily_price_kopeks, _group_pct, _offer_pct
-                    )
+            daily_price_kopeks = PricingEngine.daily_subscription_price(subscription, tariff, user)
             daily_price_label = settings.format_price(daily_price_kopeks) + '/день' if daily_price_kopeks > 0 else None
             # Оставшееся время подписки (показываем даже при паузе)
             if subscription.end_date:
@@ -3489,8 +3670,7 @@ async def get_subscription_details(
         purchases = purchases_result.scalars().all()
 
         for purchase in purchases:
-            time_remaining = purchase.expires_at - now
-            days_remaining = max(0, int(time_remaining.total_seconds() / 86400))
+            days_remaining = days_left_rounded_up(purchase.expires_at, now)
             total_duration_seconds = (purchase.expires_at - purchase.created_at).total_seconds()
             elapsed_seconds = (now - purchase.created_at).total_seconds()
             progress_percent = min(
@@ -3609,6 +3789,11 @@ async def _get_current_tariff_model(db: AsyncSession, subscription, user=None) -
                 continue
 
             base_price = packages[gb]
+            # Нулевая цена = «цена не задана»: так этот пакет трактуют бот
+            # (клавиатура докупки его исключает) и кабинет (прячет из списка и
+            # не продаёт). Здесь фильтра не было, и пакет предлагался за 0 ₽.
+            if not base_price or base_price <= 0:
+                continue
             # Применяем скидку через PricingEngine
             discounted_price, _discount_val, traffic_discount_pct = pricing_engine.calculate_traffic_discount(
                 base_price,
@@ -3858,6 +4043,13 @@ async def activate_subscription_trial_endpoint(
                 logger.info('Miniapp: используем триальный тариф', trial_tariff_name=trial_tariff.name)
         except Exception as e:
             logger.error('Ошибка получения триального тарифа', error=e)
+
+    from app.services.checkout_squad_validation import CheckoutSquadsUnavailableError, validate_checkout_squads
+
+    try:
+        await validate_checkout_squads(trial_squads)
+    except CheckoutSquadsUnavailableError as error:
+        raise HTTPException(status_code=409, detail={'code': error.code, 'message': error.message}) from error
 
     try:
         subscription = await create_trial_subscription(
@@ -4506,6 +4698,8 @@ def _format_payment_method_title(method: str) -> str:
         'mulenpay': 'MulenPay',
         'pal24': 'Pal24',
         'wata': 'WataPay',
+        'payhot': settings.get_payhot_display_name(),
+        'anore': settings.get_anore_display_name(),
         'heleket': 'Heleket',
         'tribute': 'Tribute',
         'stars': 'Telegram Stars',
@@ -4804,6 +4998,20 @@ async def _authorize_miniapp_user(
             status.HTTP_403_FORBIDDEN,
             detail={'code': 'account_blocked', 'message': 'Account is blocked or deleted'},
         )
+
+    # Mini App — тоже активность: по метке карточка показывает «последнюю
+    # активность», а сторож неактивных решает, кого удалять.
+    if mark_user_seen(user):
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+
+    # Единственное место, где запрос Mini App знает пользователя: init_data
+    # приходит телом, поэтому общей зависимости с Request здесь нет. Путь
+    # берётся из контекста запроса; действие пишется как действие, просмотр
+    # экрана — как экран, гейты — внутри планировщика.
+    schedule_miniapp_action_log(user.id)
 
     return user
 
@@ -5971,6 +6179,14 @@ async def update_subscription_traffic_endpoint(
             },
         )
 
+    from app.services.traffic_purchase_service import prepare_user_tariff_switch
+
+    subscription, accounting_panel = await prepare_user_tariff_switch(db, subscription)
+    if subscription.user_id != user.id or subscription.status not in {'active', 'trial'}:
+        raise HTTPException(status_code=403, detail='Traffic management is unavailable for this subscription')
+    old_traffic = subscription.traffic_limit_gb
+    if new_traffic == old_traffic:
+        return MiniAppSubscriptionUpdateResponse(success=True, message='No changes')
     days_remaining = max(1, math.ceil((subscription.end_date - datetime.now(UTC)).total_seconds() / 86400))
     period_hint_days = days_remaining
 
@@ -5989,6 +6205,7 @@ async def update_subscription_traffic_endpoint(
     price_difference_per_month = discounted_new_per_month - discounted_old_per_month
     total_price_difference = 0
 
+    payment_transaction = None
     if price_difference_per_month > 0:
         total_price_difference = max(100, int(price_difference_per_month * days_remaining / 30))
         if getattr(user, 'balance_kopeks', 0) < total_price_difference:
@@ -6010,6 +6227,7 @@ async def update_subscription_traffic_endpoint(
             user,
             total_price_difference,
             description,
+            commit=False,
         )
         if not success:
             raise HTTPException(
@@ -6020,25 +6238,44 @@ async def update_subscription_traffic_endpoint(
                 },
             )
 
-        await create_transaction(
+        payment_transaction = await create_transaction(
             db=db,
             user_id=user.id,
             type=TransactionType.SUBSCRIPTION_PAYMENT,
             amount_kopeks=total_price_difference,
             description=f'{description} за {days_remaining} дн.',
+            commit=False,
         )
 
     subscription.traffic_limit_gb = new_traffic
     subscription.updated_at = datetime.now(UTC)
+    if accounting_panel is not None:
+        from uuid import uuid4
+
+        from app.services.traffic_base_grant_service import stage_paid_base_grant
+
+        # This MiniApp action historically keeps purchased packages. Resize the
+        # base only, preserving spent base and every unexpired package remainder.
+        operation = str(payment_transaction.id) if payment_transaction is not None else uuid4().hex
+        await stage_paid_base_grant(db, subscription, operation_key=f'classic-traffic:{operation}', reset_base=False)
     await db.commit()
+    from app.services.traffic_purchase_service import finish_traffic_purchase
+
+    await finish_traffic_purchase(db, subscription, payment_transaction)
     await db.refresh(subscription)
     try:
         await db.refresh(user)
     except Exception:  # pragma: no cover - defensive refresh safeguard
         pass
 
-    service = SubscriptionService()
-    await service.update_remnawave_user(db, subscription)
+    try:
+        service = SubscriptionService()
+        await service.update_remnawave_user(db, subscription)
+    except Exception as error:
+        from app.services.remnawave_retry_queue import remnawave_retry_queue
+
+        remnawave_retry_queue.enqueue(subscription_id=subscription.id, user_id=user.id, action='update')
+        logger.warning('Paid traffic switch committed; panel delivery queued', error_type=type(error).__name__)
 
     await with_admin_notification_service(
         lambda service: service.send_subscription_update_notification(
@@ -6135,6 +6372,9 @@ async def update_subscription_devices_endpoint(
             },
         )
 
+    from app.database.crud.user import lock_user_for_pricing
+
+    user = await lock_user_for_pricing(db, user.id)
     # Re-read subscription under row lock to prevent concurrent device purchases exceeding limit
     locked_result = await db.execute(
         select(Subscription)
@@ -6167,11 +6407,6 @@ async def update_subscription_devices_endpoint(
         price_per_month = chargeable_diff * tariff_device_price
         days_remaining = max(1, math.ceil((subscription.end_date - datetime.now(UTC)).total_seconds() / 86400))
         period_hint_days = days_remaining
-
-        # Lock user BEFORE price computation to prevent TOCTOU on promo discount
-        from app.database.crud.user import lock_user_for_pricing
-
-        user = await lock_user_for_pricing(db, user.id)
 
         devices_discount = PricingEngine.get_addon_discount_percent(user, 'devices', period_hint_days)
 
@@ -6221,6 +6456,7 @@ async def update_subscription_devices_endpoint(
     if price_to_charge > 0:
         # Re-lock subscription after subtract_user_balance committed (which released all locks).
         # Re-validate to prevent concurrent device purchases from exceeding the limit or double-charging.
+        user = await lock_user_for_pricing(db, user.id)
         relock_result = await db.execute(
             select(Subscription)
             .where(Subscription.id == subscription.id)
@@ -6323,6 +6559,8 @@ async def _build_tariff_model(
     periods: list[MiniAppTariffPeriod] = []
     if tariff.period_prices:
         for period_str, original_price_kopeks in sorted(tariff.period_prices.items(), key=lambda x: int(x[0])):
+            if original_price_kopeks is None or original_price_kopeks < 0:
+                continue
             period_days = int(period_str)
 
             # Применяем скидку промогруппы + promo-offer (stacked)
@@ -6370,11 +6608,15 @@ async def _build_tariff_model(
         and not (settings.TARIFF_SWITCH_RESET_FREE_DAYS and current_tariff.is_free)
     ):
         # PricingEngine обрабатывает все случаи: periodic↔periodic, daily→periodic, periodic→daily
-        result = _calculate_tariff_switch(current_tariff, tariff, remaining_days, user=user)
-        switch_cost_kopeks = result.upgrade_cost
-        switch_cost_label = settings.format_price(result.upgrade_cost) if result.upgrade_cost > 0 else None
-        is_upgrade = result.is_upgrade
-        is_switch_free = result.upgrade_cost == 0
+        try:
+            result = _calculate_tariff_switch(current_tariff, tariff, remaining_days, user=user)
+            switch_cost_kopeks = result.upgrade_cost
+            switch_cost_label = settings.format_price(result.upgrade_cost) if result.upgrade_cost > 0 else None
+            is_upgrade = result.is_upgrade
+            is_switch_free = result.upgrade_cost == 0
+        except HTTPException as error:
+            if error.status_code != 400:
+                raise
 
     # Суточный тариф
     is_daily = getattr(tariff, 'is_daily', False)
@@ -6508,11 +6750,7 @@ async def get_tariffs_endpoint(
     current_tariff_model: MiniAppCurrentTariff | None = None
     current_tariff = None
 
-    # Вычисляем оставшиеся дни подписки
-    remaining_days = 0
-    if subscription and subscription.end_date:
-        delta = subscription.end_date - datetime.now(UTC)
-        remaining_days = max(0, delta.days)
+    remaining_days = remaining_days_for_switch(subscription.end_date if subscription else None)
 
     if current_tariff_id:
         current_tariff = await get_tariff_by_id(db, current_tariff_id)
@@ -6616,6 +6854,15 @@ async def purchase_tariff_endpoint(
     subs = getattr(user, 'subscriptions', None) or []
     # Find subscription with same tariff for device limit inheritance
     matching_sub = next((s for s in subs if s.tariff_id == tariff.id and s.is_active), None)
+    if matching_sub is None:
+        if settings.is_multi_tariff_enabled():
+            from app.database.crud.subscription import get_subscription_by_user_and_tariff
+
+            matching_sub = await get_subscription_by_user_and_tariff(db, user.id, tariff.id, include_inactive=True)
+        else:
+            candidate = await get_subscription_by_user_id(db, user.id)
+            if candidate is not None and candidate.tariff_id == tariff.id:
+                matching_sub = candidate
     device_limit = matching_sub.device_limit if matching_sub else None
 
     result = await pricing_engine.calculate_tariff_purchase_price(
@@ -6623,6 +6870,11 @@ async def purchase_tariff_endpoint(
         payload.period_days,
         device_limit=device_limit,
         user=user,
+        **(
+            {'daily_devices_billing_version': 1}
+            if getattr(matching_sub, 'daily_devices_billing_version', 0) == 1
+            else {}
+        ),
     )
     price_kopeks = result.final_total
     consume_promo_offer = result.promo_offer_discount > 0
@@ -6642,6 +6894,30 @@ async def purchase_tariff_endpoint(
             },
         )
 
+    from app.services.checkout_squad_validation import CheckoutSquadsUnavailableError, validate_checkout_squads
+
+    try:
+        await validate_checkout_squads(tariff.allowed_squads)
+    except CheckoutSquadsUnavailableError as error:
+        raise HTTPException(status_code=409, detail={'code': error.code, 'message': error.message}) from error
+
+    # Какую подписку продлевать. Переменной здесь не было вовсе: `if subscription:`
+    # падало NameError на КАЖДОЙ покупке тарифа через этот эндпоинт. Разрешение
+    # повторяет рабочий путь бота (app/handlers/subscription/tariff_purchase.py):
+    # в мультитарифе берётся подписка на ЭТОТ тариф, в классическом режиме —
+    # единственная подписка пользователя.
+    if settings.is_multi_tariff_enabled():
+        active_subs = await get_active_subscriptions_by_user_id(db, user.id)
+        subscription = next((s for s in active_subs if s.tariff_id == tariff.id), None)
+        if subscription is None:
+            from app.database.crud.subscription import get_subscription_by_user_and_tariff
+
+            subscription = await get_subscription_by_user_and_tariff(db, user.id, tariff.id, include_inactive=True)
+    else:
+        subscription = await get_subscription_by_user_id(db, user.id)
+
+    managed_purchase = getattr(subscription, 'traffic_accounting_mode', None) in ('managed', 'migrating')
+
     # Списываем баланс
     if is_daily_tariff:
         description = f"Активация суточного тарифа '{tariff.name}' (первый день)"
@@ -6656,6 +6932,7 @@ async def purchase_tariff_endpoint(
         description,
         consume_promo_offer=consume_promo_offer,
         mark_as_paid_subscription=True,
+        commit=not managed_purchase,
     )
     if not success:
         raise HTTPException(
@@ -6667,12 +6944,13 @@ async def purchase_tariff_endpoint(
         )
 
     # Создаём транзакцию
-    await create_transaction(
+    purchase_transaction = await create_transaction(
         db=db,
         user_id=user.id,
         type=TransactionType.SUBSCRIPTION_PAYMENT,
         amount_kopeks=price_kopeks,
         description=description,
+        commit=not managed_purchase,
     )
 
     # Получаем список серверов из тарифа
@@ -6685,10 +6963,21 @@ async def purchase_tariff_endpoint(
         all_servers, _ = await get_all_server_squads(db, available_only=True)
         squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
 
+    is_tariff_renewal = subscription is not None and subscription.tariff_id == tariff.id
+    reset_used_traffic = (
+        is_daily_tariff
+        or not is_tariff_renewal
+        or should_reset_traffic_on_tariff_purchase(
+            is_tariff_change=False,
+            was_trial=subscription.is_trial,
+            paid_kopeks=price_kopeks,
+        )
+    )
+
     if subscription:
         # Preserve extra purchased devices when renewing the same tariff
         if subscription.tariff_id == tariff.id:
-            effective_device_limit = max(tariff.device_limit or 0, subscription.device_limit or 0)
+            effective_device_limit = resolve_tariff_renewal_device_limit(tariff.device_limit, subscription.device_limit)
         else:
             effective_device_limit = tariff.device_limit
         # Смена/продление тарифа
@@ -6700,6 +6989,9 @@ async def purchase_tariff_endpoint(
             traffic_limit_gb=tariff.traffic_limit_gb,
             device_limit=effective_device_limit,
             connected_squads=squads,
+            paid_traffic_reset=False,
+            reset_used_traffic=reset_used_traffic,
+            commit=not managed_purchase,
         )
     else:
         # Создание новой подписки
@@ -6722,18 +7014,31 @@ async def purchase_tariff_endpoint(
         subscription.last_daily_charge_at = datetime.now(UTC)
         # Для суточного тарифа end_date = сейчас + 1 день (первый день уже оплачен)
         subscription.end_date = datetime.now(UTC) + timedelta(days=1)
+        subscription.pending_panel_expire_at = subscription.end_date
         await db.commit()
         await db.refresh(subscription)
 
-    # Синхронизируем с RemnaWave
-    # При покупке тарифа ВСЕГДА сбрасываем трафик в панели
+    if managed_purchase:
+        await db.commit()
+        from app.database.crud.transaction import emit_transaction_side_effects
+
+        await emit_transaction_side_effects(
+            db,
+            purchase_transaction,
+            amount_kopeks=price_kopeks,
+            user_id=user.id,
+            type=TransactionType.SUBSCRIPTION_PAYMENT,
+            description=description,
+        )
+
+    # Синхронизируем с RemnaWave: новая подписка панели ещё не известна — sync
+    # выберет create; существующая — update. Решение о сбросе совпадает с переданным в CRUD.
     service = SubscriptionService()
-    await service.update_remnawave_user(
+    await service.sync_remnawave_user(
         db,
         subscription,
-        reset_traffic=True,
+        reset_traffic=reset_used_traffic,
         reset_reason='покупка тарифа (miniapp)',
-        sync_squads=True,
     )
 
     # Сохраняем корзину для автопродления
@@ -6784,14 +7089,17 @@ def _calculate_tariff_switch(
     Returns:
         TariffSwitchResult
     """
-    from app.services.pricing_engine import pricing_engine
+    from app.services.pricing_engine import TariffSwitchPricingUnavailableError, pricing_engine
 
-    return pricing_engine.calculate_tariff_switch_cost(
-        current_tariff,
-        new_tariff,
-        remaining_days,
-        user=user,
-    )
+    try:
+        return pricing_engine.calculate_tariff_switch_cost(
+            current_tariff,
+            new_tariff,
+            remaining_days,
+            user=user,
+        )
+    except TariffSwitchPricingUnavailableError as error:
+        raise HTTPException(status_code=400, detail='Tariff pricing is unavailable') from error
 
 
 @router.post('/subscription/tariff/switch/preview')
@@ -6810,19 +7118,25 @@ async def preview_tariff_switch_endpoint(
         )
 
     subs = getattr(user, 'subscriptions', None) or []
-    active = [s for s in subs if s.is_active and s.tariff_id]
-    subscription = active[0] if len(active) == 1 else None
-    if not subscription:
-        # If multiple active or none, require explicit subscription_id
-        if hasattr(payload, 'subscription_id') and payload.subscription_id:
-            subscription = next((s for s in subs if s.id == payload.subscription_id), None)
+    if payload.subscription_id:
+        subscription = next((s for s in subs if s.id == payload.subscription_id), None)
+    else:
+        eligible = [
+            s
+            for s in subs
+            if s.tariff_id and s.status in ('active', 'trial', 'limited') and remaining_days_for_switch(s.end_date) > 0
+        ]
+        subscription = eligible[0] if len(eligible) == 1 else None
     if not subscription or not subscription.tariff_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={'code': 'no_subscription', 'message': 'No active subscription with tariff'},
         )
 
-    if subscription.status not in ('active', 'trial'):
+    if (
+        subscription.status not in ('active', 'trial', 'limited')
+        or remaining_days_for_switch(subscription.end_date) == 0
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={'code': 'subscription_inactive', 'message': 'Subscription is not active'},
@@ -6881,11 +7195,7 @@ async def preview_tariff_switch_endpoint(
             detail={'code': 'tariff_not_available', 'message': 'Tariff not available for your promo group'},
         )
 
-    # Рассчитываем оставшиеся дни
-    remaining_days = 0
-    if subscription.end_date and subscription.end_date > datetime.now(UTC):
-        delta = subscription.end_date - datetime.now(UTC)
-        remaining_days = max(0, delta.days)
+    remaining_days = remaining_days_for_switch(subscription.end_date)
 
     # Рассчитываем стоимость переключения (PricingEngine обрабатывает все случаи: periodic↔periodic, daily↔periodic)
     switch_result = _calculate_tariff_switch(current_tariff, new_tariff, remaining_days, user=user)
@@ -6936,23 +7246,36 @@ async def switch_tariff_endpoint(
     if payload.subscription_id:
         subscription = next((s for s in subs if s.id == payload.subscription_id), None)
     else:
-        subscription = next((s for s in subs if s.is_active and s.tariff_id), None)
+        eligible = [
+            s
+            for s in subs
+            if s.tariff_id and s.status in ('active', 'trial', 'limited') and remaining_days_for_switch(s.end_date) > 0
+        ]
+        subscription = eligible[0] if len(eligible) == 1 else None
     if not subscription or not subscription.tariff_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={'code': 'no_subscription', 'message': 'No active subscription with tariff'},
         )
 
-    # Lock subscription row to prevent concurrent switch race condition
-    locked_result = await db.execute(
-        select(Subscription)
-        .where(Subscription.id == subscription.id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    subscription = locked_result.scalar_one()
+    from app.database.crud.user import lock_user_for_pricing
+    from app.services.traffic_purchase_service import prepare_user_tariff_switch
 
-    if subscription.status not in ('active', 'trial'):
+    subscription, accounting_panel = await prepare_user_tariff_switch(db, subscription)
+    user = await lock_user_for_pricing(db, user.id)
+    if subscription.user_id != user.id:
+        raise HTTPException(status_code=404, detail='Subscription not found')
+    if settings.is_multi_tariff_enabled():
+        from app.database.crud.subscription import get_subscription_by_user_and_tariff
+
+        existing_target = await get_subscription_by_user_and_tariff(db, user.id, payload.tariff_id)
+        if existing_target and existing_target.id != subscription.id:
+            raise HTTPException(status_code=409, detail='You already have an active subscription for the target tariff')
+
+    if (
+        subscription.status not in ('active', 'trial', 'limited')
+        or remaining_days_for_switch(subscription.end_date) == 0
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={'code': 'subscription_inactive', 'message': 'Subscription is not active'},
@@ -7010,16 +7333,18 @@ async def switch_tariff_endpoint(
             detail={'code': 'tariff_not_available', 'message': 'Tariff not available'},
         )
 
-    # Lock user BEFORE price computation to prevent TOCTOU on promo offer
-    from app.database.crud.user import lock_user_for_pricing
+    from app.services.checkout_squad_validation import CheckoutSquadsUnavailableError, validate_checkout_squads
 
-    user = await lock_user_for_pricing(db, user.id)
+    try:
+        await validate_checkout_squads(new_tariff.allowed_squads)
+    except CheckoutSquadsUnavailableError as error:
+        raise HTTPException(status_code=409, detail={'code': error.code, 'message': error.message}) from error
 
-    # Рассчитываем оставшиеся дни
-    remaining_days = 0
-    if subscription.end_date and subscription.end_date > datetime.now(UTC):
-        delta = subscription.end_date - datetime.now(UTC)
-        remaining_days = max(0, delta.days)
+    # Оверлей грейса, осевший в подписке (v4.10–4.11), — не её срок: вернуть до расчёта.
+    from app.services.grace_access_echo import undo_grace_overlay_echo
+
+    await undo_grace_overlay_echo(db, subscription)
+    remaining_days = remaining_days_for_switch(subscription.end_date)
 
     # Рассчитываем стоимость (PricingEngine обрабатывает все случаи)
     switch_result = _calculate_tariff_switch(current_tariff, new_tariff, remaining_days, user=user)
@@ -7076,7 +7401,7 @@ async def switch_tariff_endpoint(
         # Бесплатный переход (downgrade) — записываем в историю
         description = f"Переход на тариф '{new_tariff.name}'"
         switch_transaction = None
-        await create_transaction(
+        switch_transaction = await create_transaction(
             db=db,
             user_id=user.id,
             type=TransactionType.SUBSCRIPTION_PAYMENT,
@@ -7098,7 +7423,10 @@ async def switch_tariff_endpoint(
     # Обновляем подписку - меняем тариф без изменения даты
     from app.database.crud.subscription import calc_device_limit_on_tariff_switch
 
+    subscription.daily_devices_billing_version = 0
     subscription.tariff_id = new_tariff.id
+    if accounting_panel is not None:
+        subscription.tariff = new_tariff
     subscription.traffic_limit_gb = new_tariff.traffic_limit_gb
     subscription.device_limit = calc_device_limit_on_tariff_switch(
         current_device_limit=subscription.device_limit,
@@ -7116,7 +7444,9 @@ async def switch_tariff_endpoint(
     subscription.purchased_traffic_gb = 0
     subscription.traffic_reset_at = None
 
-    if settings.RESET_TRAFFIC_ON_TARIFF_SWITCH:
+    # Счётчик трафика обнуляет только ОПЛАЧЕННОЕ переключение (см. tariff_switch_policy).
+    reset_used_traffic = should_reset_used_traffic(upgrade_cost)
+    if reset_used_traffic and accounting_panel is None:
         subscription.traffic_used_gb = 0.0
 
     # Обработка daily полей при смене тарифа
@@ -7129,6 +7459,7 @@ async def switch_tariff_endpoint(
         subscription.last_daily_charge_at = datetime.now(UTC)
         # Для суточного тарифа end_date = сейчас + 1 день
         subscription.end_date = datetime.now(UTC) + timedelta(days=1)
+        subscription.pending_panel_expire_at = subscription.end_date
         logger.info('🔄 Смена на суточный тариф: установлены daily поля, end_date', end_date=subscription.end_date)
     elif old_is_daily and not new_is_daily:
         # Переход с суточного на обычный тариф - очищаем daily поля
@@ -7137,6 +7468,7 @@ async def switch_tariff_endpoint(
         # Устанавливаем дату окончания для периодного тарифа
         if new_period_days > 0:
             subscription.end_date = datetime.now(UTC) + timedelta(days=new_period_days)
+            subscription.pending_panel_expire_at = subscription.end_date
             logger.info(
                 '🔄 Смена с суточного на периодный тариф: end_date= ( дней)',
                 end_date=subscription.end_date,
@@ -7145,6 +7477,22 @@ async def switch_tariff_endpoint(
         else:
             logger.info('🔄 Смена с суточного на обычный тариф: очищены daily поля')
 
+    # Новый тариф дал трафик — снять «трафик кончился», иначе открытый
+    # грейс удержит Telegram-only оверлей в панели.
+    from app.services.tariff_switch_policy import lift_traffic_limit_after_switch
+
+    lift_traffic_limit_after_switch(subscription)
+
+    if accounting_panel is not None:
+        from app.services.traffic_accounting_service import change_managed_tariff_locked
+
+        await change_managed_tariff_locked(
+            db,
+            subscription,
+            accounting_panel,
+            operation_key=f'user-switch:{switch_transaction.id}',
+            reset_base=reset_used_traffic,
+        )
     await db.commit()
 
     # Emit deferred side-effects after atomic commit
@@ -7164,7 +7512,7 @@ async def switch_tariff_endpoint(
     await db.refresh(user)
 
     # Синхронизируем с RemnaWave (опционально сбрасываем трафик по настройке)
-    should_reset_traffic = settings.RESET_TRAFFIC_ON_TARIFF_SWITCH
+    should_reset_traffic = reset_used_traffic and accounting_panel is None
     try:
         service = SubscriptionService()
         await service.update_remnawave_user(
@@ -7213,10 +7561,10 @@ async def purchase_traffic_topup_endpoint(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Докупка трафика для подписки."""
-    from app.database.crud.subscription import add_subscription_traffic
     from app.database.crud.transaction import create_transaction
     from app.database.crud.user import subtract_user_balance
     from app.database.models import TransactionType
+    from app.services.traffic_purchase_service import add_subscription_traffic
     from app.utils.pricing_utils import calculate_prorated_price
     from app.webapi.schemas.miniapp import MiniAppTrafficTopupResponse
 
@@ -7305,9 +7653,33 @@ async def purchase_traffic_topup_endpoint(
         )
 
     base_price_kopeks = packages[payload.gb]
+    if not base_price_kopeks or base_price_kopeks <= 0:
+        # Без этой проверки пакет с непроставленной ценой продавался за 0 ₽ —
+        # трафик выдавался бесплатно. Бот и кабинет такой пакет не показывают
+        # и не продают; список Mini App теперь тоже, но запрос приходит извне
+        # и на список не опирается.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                'code': 'package_not_priced',
+                'message': f'Traffic package {payload.gb}GB has no price configured',
+            },
+        )
 
     # Lock user BEFORE price computation to prevent TOCTOU on promo discount
     from app.database.crud.user import lock_user_for_pricing
+    from app.services.traffic_purchase_service import prepare_traffic_purchase
+
+    try:
+        subscription, accounting_panel = await prepare_traffic_purchase(db, subscription, requested_gb=payload.gb)
+    except Exception as error:
+        await db.rollback()
+        # Preflight failed before any charge or grant. Do not report an
+        # ambiguous gateway outcome to a client deciding whether to retry.
+        raise HTTPException(
+            status_code=409,
+            detail='Traffic purchase was not applied. No funds were charged. Please try again.',
+        ) from error
 
     user = await lock_user_for_pricing(db, user.id)
 
@@ -7342,7 +7714,7 @@ async def purchase_traffic_topup_endpoint(
         traffic_description = f'Докупка {payload.gb} ГБ трафика (скидка {traffic_discount_percent}%)'
     else:
         traffic_description = f'Докупка {payload.gb} ГБ трафика'
-    success = await subtract_user_balance(db, user, final_price, traffic_description)
+    success = await subtract_user_balance(db, user, final_price, traffic_description, commit=False)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -7353,12 +7725,24 @@ async def purchase_traffic_topup_endpoint(
         )
 
     # Добавляем трафик (add_subscription_traffic уже создаёт TrafficPurchase и обновляет все необходимые поля)
-    await add_subscription_traffic(db, subscription, payload.gb)
+    await add_subscription_traffic(db, subscription, payload.gb, panel=accounting_panel, commit=False)
 
     # Реактивируем подписку если она была DISABLED/EXPIRED (например, после LIMITED/EXPIRED в RemnaWave)
     from app.database.crud.subscription import reactivate_subscription
 
-    await reactivate_subscription(db, subscription)
+    await reactivate_subscription(db, subscription, commit=False)
+    payment_transaction = await create_transaction(
+        db=db,
+        user_id=user.id,
+        type=TransactionType.SUBSCRIPTION_PAYMENT,
+        amount_kopeks=final_price,
+        description=traffic_description,
+        commit=False,
+    )
+    await db.commit()
+    from app.services.traffic_purchase_service import finish_traffic_purchase
+
+    await finish_traffic_purchase(db, subscription, payment_transaction)
 
     # Синхронизируем с RemnaWave
     try:
@@ -7382,15 +7766,6 @@ async def purchase_traffic_topup_endpoint(
                 user_id=subscription.user_id,
                 action='update',
             )
-
-    # Создаем транзакцию
-    await create_transaction(
-        db,
-        user_id=user.id,
-        type=TransactionType.SUBSCRIPTION_PAYMENT,
-        amount_kopeks=final_price,
-        description=traffic_description,
-    )
 
     await db.refresh(user)
     await db.refresh(subscription)
@@ -7441,8 +7816,6 @@ async def toggle_daily_subscription_pause_endpoint(
             detail={'code': 'not_daily_tariff', 'message': 'Subscription is not on a daily tariff'},
         )
 
-    raw_daily_price = getattr(tariff, 'daily_price_kopeks', 0)
-
     # Lock user BEFORE reading state and mutating to prevent TOCTOU on promo group
     # and to ensure is_daily_paused mutation is not overwritten by populate_existing
     from app.database.crud.user import lock_user_for_pricing
@@ -7457,6 +7830,16 @@ async def toggle_daily_subscription_pause_endpoint(
             detail={'code': 'subscription_lost', 'message': 'Subscription not found after lock'},
         )
 
+    from app.services.traffic_purchase_service import lock_daily_accounting_subscription
+
+    try:
+        subscription = await lock_daily_accounting_subscription(db, subscription, user.id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    tariff = await get_tariff_by_id(db, subscription.tariff_id)
+    if not tariff or not tariff.is_daily or subscription.is_trial:
+        raise HTTPException(status_code=400, detail='Daily paid subscription required')
+
     # Определяем состояние из LOCKED экземпляра
     from app.database.models import SubscriptionStatus
 
@@ -7466,22 +7849,21 @@ async def toggle_daily_subscription_pause_endpoint(
         SubscriptionStatus.EXPIRED.value,
         SubscriptionStatus.LIMITED.value,
     )
+    was_limited = subscription.status == SubscriptionStatus.LIMITED.value
 
     # System-DISABLED subs (is_daily_paused=False) должны идти по пути resume
     if was_disabled and not is_currently_paused:
         new_paused_state = False  # Force resume path
     else:
         new_paused_state = not is_currently_paused
+    if not new_paused_state and user.restriction_subscription:
+        raise HTTPException(status_code=403, detail='Subscription renewal is restricted')
     subscription.is_daily_paused = new_paused_state
 
     # Apply group discount to daily price (consistent with DailySubscriptionService and resume-after-topup)
     from app.services.pricing_engine import PricingEngine
 
-    promo_group = PricingEngine.resolve_promo_group(user)
-    daily_group_pct = promo_group.get_discount_percent('period', 1) if promo_group else 0
-    daily_price = (
-        PricingEngine.apply_discount(raw_daily_price, daily_group_pct) if daily_group_pct > 0 else raw_daily_price
-    )
+    daily_price = PricingEngine.daily_subscription_price(subscription, tariff, user)
 
     resume_transaction = None
 
@@ -7539,6 +7921,7 @@ async def toggle_daily_subscription_pause_endpoint(
             subscription.status = SubscriptionStatus.ACTIVE.value
             subscription.last_daily_charge_at = now
             subscription.end_date = now + timedelta(days=1)
+            subscription.pending_panel_expire_at = subscription.end_date
 
             logger.info(
                 'Суточная подписка восстановлена в ACTIVE (miniapp)',
@@ -7549,6 +7932,11 @@ async def toggle_daily_subscription_pause_endpoint(
     # Re-apply is_daily_paused on the current identity-mapped instance
     # (subtract_user_balance with populate_existing=True may have reloaded it from DB)
     subscription.is_daily_paused = new_paused_state
+
+    if not new_paused_state and was_disabled:
+        from app.services.traffic_purchase_service import stage_daily_resume_grant
+
+        await stage_daily_resume_grant(db, subscription, tariff, resume_transaction)
 
     await db.commit()
     await db.refresh(subscription)
@@ -7589,6 +7977,14 @@ async def toggle_daily_subscription_pause_endpoint(
             logger.warning('Failed to restore connected_squads (miniapp)', error=sq_err)
 
         # Sync with RemnaWave
+        # Возобновление списывает суточную оплату — обнуление счётчика решает
+        # общая политика суточного списания, а не жёсткая константа.
+        from app.services.traffic_reset_policy import lift_panel_traffic_limit, should_reset_traffic_on_daily_charge
+
+        reset_traffic = subscription.traffic_accounting_mode != 'managed' and should_reset_traffic_on_daily_charge(
+            tariff
+        )
+        reset_reason = 'суточное списание (возобновление)' if reset_traffic else None
         try:
             service = SubscriptionService()
             # Гейт «обновлять или создавать» обязан смотреть на ту же идентичность,
@@ -7604,16 +8000,16 @@ async def toggle_daily_subscription_pause_endpoint(
                 await service.update_remnawave_user(
                     db,
                     subscription,
-                    reset_traffic=False,
-                    reset_reason=None,
+                    reset_traffic=reset_traffic,
+                    reset_reason=reset_reason,
                     sync_squads=True,
                 )
             else:
                 await service.create_remnawave_user(
                     db,
                     subscription,
-                    reset_traffic=False,
-                    reset_reason=None,
+                    reset_traffic=reset_traffic,
+                    reset_reason=reset_reason,
                 )
                 # POST /api/users may ignore activeInternalSquads —
                 # follow up with PATCH to ensure internal squads are assigned
@@ -7626,6 +8022,8 @@ async def toggle_daily_subscription_pause_endpoint(
                 )
                 if _created_panel_user_id and subscription.connected_squads:
                     try:
+                        # Досыл сквадов — часть того же события оплаты:
+                        # счётчик уже обнулён вызовом выше, второй раз не надо.
                         await service.update_remnawave_user(
                             db,
                             subscription,
@@ -7634,6 +8032,15 @@ async def toggle_daily_subscription_pause_endpoint(
                         )
                     except Exception as squad_err:
                         logger.warning('Failed to sync squads after user creation (miniapp)', error=squad_err)
+
+            if reset_traffic:
+                # Счётчик бота ведут по данным панели, но до ближайшего прохода
+                # мониторинга он показывал бы исчерпанный трафик.
+                subscription.traffic_used_gb = 0.0
+                await db.commit()
+                if was_limited:
+                    # PATCH сам по себе статус «трафик исчерпан» не снимает.
+                    await lift_panel_traffic_limit(db, subscription, service=service)
         except Exception as e:
             logger.error('Ошибка синхронизации с RemnaWave при возобновлении', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
@@ -7682,4 +8089,70 @@ async def toggle_daily_subscription_pause_endpoint(
         is_paused=new_paused_state,
         balance_kopeks=user.balance_kopeks,
         balance_label=settings.format_price(user.balance_kopeks),
+    )
+
+
+async def _resolve_anore_payment_status(
+    payment_service: PaymentService,
+    db: AsyncSession,
+    user: User,
+    query: MiniAppPaymentStatusQuery,
+) -> MiniAppPaymentStatusResult:
+    from app.database.crud.anore import get_anore_payment_by_id, get_anore_payment_by_invoice_id
+
+    payment = None
+    if query.local_payment_id:
+        payment = await get_anore_payment_by_id(db, query.local_payment_id)
+    elif query.payment_id or query.invoice_id:
+        payment = await get_anore_payment_by_invoice_id(db, query.payment_id or query.invoice_id)
+    # Ownership is checked before contacting the provider or changing accounting.
+    if payment is None or payment.user_id != user.id:
+        return MiniAppPaymentStatusResult(method='anore', status='pending', is_paid=False, message='Payment not found')
+    result = await payment_service.check_anore_payment_status(db, payment.order_id)
+    paid = bool((result or {}).get('is_paid')) and not payment.is_test
+    state = 'pending' if payment.is_test else _classify_status((result or {}).get('status') or payment.status, paid)
+    return MiniAppPaymentStatusResult(
+        method='anore',
+        status=state,
+        is_paid=paid,
+        amount_kopeks=payment.amount_kopeks,
+        currency=payment.currency,
+        completed_at=payment.paid_at,
+        transaction_id=payment.transaction_id,
+        external_id=payment.anore_payment_id,
+        message='Sandbox payment: no funds credited' if payment.is_test else None,
+        extra={'local_payment_id': payment.id, 'payment_id': payment.anore_payment_id, 'order_id': payment.order_id},
+    )
+
+
+async def _resolve_payhot_payment_status(
+    payment_service: PaymentService,
+    db: AsyncSession,
+    user: User,
+    query: MiniAppPaymentStatusQuery,
+) -> MiniAppPaymentStatusResult:
+    from app.database.crud.payhot import get_payhot_payment_by_id, get_payhot_payment_by_invoice_id
+
+    payment = None
+    if query.local_payment_id:
+        payment = await get_payhot_payment_by_id(db, query.local_payment_id)
+    elif query.payment_id or query.invoice_id:
+        payment = await get_payhot_payment_by_invoice_id(db, query.payment_id or query.invoice_id)
+    # Ownership is checked before contacting the provider or changing accounting.
+    if payment is None or payment.user_id != user.id:
+        return MiniAppPaymentStatusResult(method='payhot', status='pending', is_paid=False, message='Payment not found')
+    result = await payment_service.check_payhot_payment_status(db, payment.id)
+    paid = bool((result or {}).get('is_paid'))
+    state = _classify_status((result or {}).get('status') or payment.status, paid)
+    return MiniAppPaymentStatusResult(
+        method='payhot',
+        status=state,
+        is_paid=paid,
+        amount_kopeks=payment.amount_kopeks,
+        currency=payment.currency,
+        completed_at=payment.paid_at,
+        transaction_id=payment.transaction_id,
+        external_id=payment.payhot_payment_id,
+        message=None,
+        extra={'local_payment_id': payment.id, 'payment_id': payment.payhot_payment_id, 'order_id': payment.order_id},
     )

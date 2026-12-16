@@ -46,69 +46,45 @@ from app.database.models import (
     User,
     UserPromoGroup,
     UserStatus,
+    WithdrawalRequest,
+    WithdrawalRequestStatus,
 )
 from app.external.remnawave_api import (
     RemnaWaveAPIError,
     RemnaWaveUser,
-    UserStatus as RemnaWaveUserStatus,
     is_user_not_found_error,
 )
 from app.localization.texts import get_texts
+from app.services.autopay_guard import lock_autopay_target
+from app.services.autopay_period import resolve_autopay_period_candidate
 from app.services.grace_access_runtime import update_panel_user_grace_safe
 from app.services.notification_delivery_service import (
     NotificationType,
     notification_delivery_service,
 )
 from app.services.notification_settings_service import NotificationSettingsService
+from app.services.panel_sync import (
+    GRACE_MARKER_FIELDS,
+    PanelAccountOwnedByAnotherUser,
+    PanelSnapshot,
+    is_subscription_live,
+    panel_date_is_grace_overlay,
+    panel_date_is_grace_tail,
+    project_onto_subscription,
+    push_subscription,
+    read_panel_user,
+    resolve_panel_identity,
+)
 from app.services.promo_offer_service import promo_offer_service
-from app.services.subscription_service import SubscriptionService, get_traffic_reset_strategy
+from app.services.subscription_service import SubscriptionService
 from app.utils.cache import cache
 from app.utils.formatters import format_username_link
 from app.utils.message_patch import caption_exceeds_telegram_limit
-from app.utils.miniapp_buttons import build_miniapp_or_callback_button
+from app.utils.miniapp_buttons import build_miniapp_or_callback_button, build_subscription_extend_button
 from app.utils.promo_offer import get_user_active_promo_discount_percent
-from app.utils.subscription_utils import (
-    resolve_hwid_device_limit_for_payload,
-)
+from app.utils.rich_notify import try_send_rich_notification
+from app.utils.subscription_time import ends_within_days
 from app.utils.timezone import format_local_datetime
-
-
-def resolve_autopay_period_candidate(candidate, tariff) -> int | None:
-    """Return ``candidate`` only if it is a valid renewal period for ``tariff``.
-
-    Validation is **fail-closed**: we never let an unvalidated period drive
-    autopay extension. Resolution order for the allowlist:
-
-    1. ``tariff.get_available_periods()`` if the tariff exists and has any
-       priced periods.
-    2. ``settings.get_available_renewal_periods()`` as the global allowlist
-       (for tariff-less / classic-mode subscriptions, or tariffs with empty
-       ``period_prices``).
-
-    Returns ``None`` for ``candidate`` that is falsy, non-positive, or not in
-    either allowlist — letting the caller fall through to the next tier
-    (typically ``tariff.get_shortest_period()`` and finally the hard 30-day
-    floor).
-    """
-    if not candidate or candidate <= 0:
-        return None
-
-    available_periods: list[int] = []
-    if tariff is not None:
-        try:
-            available_periods = list(tariff.get_available_periods() or [])
-        except Exception:
-            available_periods = []
-
-    if not available_periods:
-        try:
-            available_periods = list(settings.get_available_renewal_periods() or [])
-        except Exception:
-            available_periods = []
-
-    if not available_periods or candidate not in available_periods:
-        return None
-    return candidate
 
 
 @dataclass
@@ -197,6 +173,30 @@ logger = structlog.get_logger(__name__)
 LOGO_PATH = Path(settings.LOGO_FILE)
 
 
+async def _reload_subscription(db: AsyncSession, subscription_id: int) -> Subscription | None:
+    result = await db.execute(
+        select(Subscription)
+        .options(selectinload(Subscription.user), selectinload(Subscription.tariff))
+        .execution_options(populate_existing=True)
+        .where(Subscription.id == subscription_id)
+    )
+    return result.scalar_one_or_none()
+
+
+def _expires_by_own_date(subscription: Subscription, *, now: datetime) -> bool:
+    """Подписка всё ещё та, что попала в выборку истёкших: ACTIVE с прошедшей датой."""
+    end_date = subscription.end_date
+    if end_date is None or subscription.status != SubscriptionStatus.ACTIVE.value:
+        return False
+    if end_date.tzinfo is None:
+        end_date = end_date.replace(tzinfo=UTC)
+    return end_date <= now
+
+
+DEVICE_OVERFLOW_FIRST_CHECK_DELAY_SECONDS = 10 * 60
+DEVICE_OVERFLOW_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+
+
 class MonitoringService:
     def __init__(self, bot=None):
         self.is_running = False
@@ -205,6 +205,10 @@ class MonitoringService:
         self._notified_users: set[str] = set()
         self._last_cleanup = datetime.now(UTC)
         self._sla_task = None
+        self._withdrawal_reminder_task = None
+        self._user_reminder_task = None
+        self._device_overflow_task = None
+        self._live_menu_task = None
         # In-memory fallback состояния уведомлений об ошибке автоплатежа (на случай
         # недоступности Redis). Ключ — (subscription_id, cycle_token=int(end_date.timestamp())).
         self._autopay_fail_state: dict[tuple[int, int], dict] = {}
@@ -229,6 +233,30 @@ class MonitoringService:
         # Skip blocked/deleted users to save Telegram rate limits
         if user and user.status in (UserStatus.BLOCKED.value, UserStatus.DELETED.value):
             logger.debug('Пропуск уведомления: пользователь недоступен', user_id=user.id, status=user.status)
+            return None
+
+        # Rich-путь идёт первым, чтобы уведомления мониторинга выглядели так же, как
+        # меню. Логотип не теряется: в rich он вставляется публичной ссылкой в <img>,
+        # тем же способом, что и в шапке rich-меню. Таймаут тот же, что у классических
+        # отправок ниже, и попытка ровно одна — иначе бюджет цикла на получателя
+        # удвоился бы, а его как раз и ограничивали, чтобы цикл не залипал.
+        try:
+            sent_rich = await try_send_rich_notification(
+                self.bot,
+                chat_id,
+                text,
+                keyboard=reply_markup,
+                with_logo=settings.ENABLE_LOGO_MODE,
+                timeout=settings.MONITORING_NOTIFICATION_SEND_TIMEOUT,
+            )
+        except TimeoutError:
+            logger.warning(
+                'rich-уведомление зависло дольше таймаута — пропускаем получателя, цикл продолжается',
+                chat_id=chat_id,
+                timeout=settings.MONITORING_NOTIFICATION_SEND_TIMEOUT,
+            )
+            return None
+        if sent_rich:
             return None
 
         if (
@@ -326,6 +354,31 @@ class MonitoringService:
                 self._sla_task = asyncio.create_task(self._sla_loop())
         except Exception as e:
             logger.error('Не удалось запустить SLA-мониторинг', error=e)
+        # Напоминания о заявках на вывод без решения — та же схема, что SLA тикетов
+        try:
+            if not self._withdrawal_reminder_task or self._withdrawal_reminder_task.done():
+                self._withdrawal_reminder_task = asyncio.create_task(self._withdrawal_reminder_loop())
+        except Exception as e:
+            logger.error('Не удалось запустить напоминания о заявках на вывод', error=e)
+        # Напоминания пользователям (раздел «Напоминания» в кабинете)
+        try:
+            if not self._user_reminder_task or self._user_reminder_task.done():
+                self._user_reminder_task = asyncio.create_task(self._user_reminder_loop())
+        except Exception as e:
+            logger.error('Не удалось запустить напоминания пользователям', error=e)
+        # Устройства сверх лимита подписки — раз в сутки, сводка админам
+        try:
+            if not self._device_overflow_task or self._device_overflow_task.done():
+                self._device_overflow_task = asyncio.create_task(self._device_overflow_loop())
+        except Exception as e:
+            logger.error('Не удалось запустить проверку превышения лимита устройств', error=e)
+        try:
+            if not self._live_menu_task or self._live_menu_task.done():
+                from app.services.live_menu_service import live_menu_loop
+
+                self._live_menu_task = asyncio.create_task(live_menu_loop(self))
+        except Exception as e:
+            logger.error('Не удалось запустить живое меню', error=e)
 
         while self.is_running:
             try:
@@ -344,6 +397,14 @@ class MonitoringService:
                 self._sla_task.cancel()
         except Exception:
             pass
+        if self._withdrawal_reminder_task and not self._withdrawal_reminder_task.done():
+            self._withdrawal_reminder_task.cancel()
+        if self._user_reminder_task and not self._user_reminder_task.done():
+            self._user_reminder_task.cancel()
+        if self._device_overflow_task and not self._device_overflow_task.done():
+            self._device_overflow_task.cancel()
+        if self._live_menu_task and not self._live_menu_task.done():
+            self._live_menu_task.cancel()
 
     async def _monitoring_cycle(self):
         async with AsyncSessionLocal() as db:
@@ -390,9 +451,24 @@ class MonitoringService:
                 # Реконсилиация рекуррентных подписок Lava: та же страховка на
                 # случай потерянных вебхуков / недошедших отмен.
                 await self._reconcile_lava_subscriptions(db)
+
+                # Реконсилиация подписок Cashera + доначисление пропущенных списаний.
+                await self._reconcile_cashera_subscriptions(db)
+                try:
+                    from app.services.cispay_recurrent_service import reconcile_cispay_agreements
+
+                    await reconcile_cispay_agreements(db, bot=self.bot)
+                except Exception:
+                    await db.rollback()
+                    logger.warning('CisPay recurring reconciliation unavailable')
+                await self._reconcile_payhot_subscriptions(db)
                 await self._check_expired_subscriptions(db)
                 await self._check_expiring_subscriptions(db)
                 await self._check_trial_expiring_soon(db)
+                # Channel checks use their own batch sessions and may wait on
+                # Telegram for minutes. Release the completed outer transaction
+                # so PostgreSQL does not terminate it while it sits idle.
+                await db.commit()
                 await self._check_trial_channel_subscriptions(db)
                 await self._check_expired_subscription_followups(db)
                 await self._check_traffic_warnings(db)
@@ -521,12 +597,13 @@ class MonitoringService:
                 user, user.balance_kopeks, charge_amount, subscription=subscription, is_final=is_final
             )
         elif not user.telegram_id:
+            texts = get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
             if is_final:
-                reason_text = 'Последнее напоминание: подписка скоро отключится — недостаточно средств'
+                reason_text = texts.t('MONITOR_AUTOPAY_FINAL_REASON', '')
             elif cause == 'charge_error':
-                reason_text = 'Ошибка списания средств'
+                reason_text = texts.t('MONITOR_AUTOPAY_CHARGE_REASON', '')
             else:
-                reason_text = 'Недостаточно средств на балансе'
+                reason_text = texts.t('MONITOR_AUTOPAY_BALANCE_REASON', '')
             await notification_delivery_service.notify_autopay_failed(user=user, reason=reason_text)
 
         apply_autopay_fail_notification(state, reason, now_ts)
@@ -535,51 +612,28 @@ class MonitoringService:
 
     async def _check_expired_subscriptions(self, db: AsyncSession):
         try:
-            from app.database.crud.subscription import is_recently_updated_by_webhook
-
             expired_subscriptions = await get_expired_subscriptions(db)
 
-            for subscription in expired_subscriptions:
-                if is_recently_updated_by_webhook(subscription):
-                    logger.debug(
-                        'Пропуск expire подписки : обновлена вебхуком недавно', subscription_id=subscription.id
-                    )
-                    continue
-
-                from app.database.crud.subscription import expire_subscription
-
-                # Capture tariff name before expire_subscription's db.refresh() expires the relationship
-                _tariff_name = subscription.tariff.name if getattr(subscription, 'tariff', None) else None
-
-                await expire_subscription(db, subscription)
-
-                user = await get_user_by_id(db, subscription.user_id)
-                if user and self.bot:
-                    from app.utils.notification_prefs import is_subscription_expiry_enabled
-
-                    # Skip notification if user has another ACTIVE subscription (multi-tariff)
-                    skip_notify = (
-                        not NotificationSettingsService.are_notifications_globally_enabled()
-                        or not is_subscription_expiry_enabled(user)
-                    )
-                    if settings.is_multi_tariff_enabled():
-                        other_active = await db.execute(
-                            select(Subscription.id)
-                            .where(
-                                Subscription.user_id == user.id,
-                                Subscription.id != subscription.id,
-                                Subscription.status == SubscriptionStatus.ACTIVE.value,
-                                Subscription.end_date > datetime.now(UTC),
-                            )
-                            .limit(1)
-                        )
-                        skip_notify = skip_notify or other_active.scalar_one_or_none() is not None
-                    if not skip_notify:
-                        await self._send_subscription_expired_notification(user, subscription, tariff_name=_tariff_name)
-
-                logger.info(
-                    "🔴 Подписка пользователя истекла и статус изменен на 'expired'", user_id=subscription.user_id
-                )
+            rolled_back = False
+            # Идентификаторы — заранее: после отката обращение к объектам из списка
+            # полезло бы в базу ленивой подгрузкой.
+            listed_pairs = [(listed.id, listed) for listed in expired_subscriptions]
+            for subscription_id, listed in listed_pairs:
+                try:
+                    subscription = listed
+                    if rolled_back:
+                        # Откат сбросил загруженное: перечитываем подписку со связями,
+                        # иначе ленивая подгрузка в асинхронном коде уронит и её.
+                        subscription = await _reload_subscription(db, subscription_id)
+                        if subscription is None:
+                            continue
+                    await self._expire_if_due(db, subscription)
+                except Exception:
+                    # Одна подписка (удалили во время прохода, панель ответила мусором) не
+                    # должна останавливать гашение всех остальных.
+                    logger.exception('Не удалось обработать истёкшую подписку', subscription_id=subscription_id)
+                    await db.rollback()
+                    rolled_back = True
 
             if expired_subscriptions:
                 await self._log_monitoring_event(
@@ -591,6 +645,139 @@ class MonitoringService:
 
         except Exception as e:
             logger.error('Ошибка проверки истёкших подписок', error=e)
+
+    async def _expire_if_due(self, db: AsyncSession, subscription: Subscription) -> None:
+        """Погасить одну подписку из выборки истёкших, если её не продлили ни в панели, ни в боте."""
+        from app.database.crud.subscription import is_recently_updated_by_webhook
+
+        if is_recently_updated_by_webhook(subscription):
+            logger.debug('Пропуск expire подписки : обновлена вебхуком недавно', subscription_id=subscription.id)
+            return
+
+        # Панель — истина по сроку: продлили руками в панели, а бот ещё не читал —
+        # забираем дату оттуда и не гасим.
+        if await self._panel_keeps_alive(db, subscription):
+            return
+
+        from app.database.crud.subscription import expire_subscription_if_still_due
+
+        # Capture tariff name before the expiry's db.refresh() expires the relationship
+        _tariff_name = subscription.tariff.name if getattr(subscription, 'tariff', None) else None
+
+        if not await expire_subscription_if_still_due(db, subscription):
+            # Продлили в последний момент — между проверкой и записью.
+            logger.info('Подписку продлили, пока её гасили, — оставляем', subscription_id=subscription.id)
+            return
+
+        user = await get_user_by_id(db, subscription.user_id)
+        if user and self.bot:
+            from app.utils.notification_prefs import is_subscription_expiry_enabled
+
+            # Skip notification if user has another ACTIVE subscription (multi-tariff)
+            skip_notify = (
+                not NotificationSettingsService.are_notifications_globally_enabled()
+                or not is_subscription_expiry_enabled(user)
+            )
+            if settings.is_multi_tariff_enabled():
+                other_active = await db.execute(
+                    select(Subscription.id)
+                    .where(
+                        Subscription.user_id == user.id,
+                        Subscription.id != subscription.id,
+                        Subscription.status == SubscriptionStatus.ACTIVE.value,
+                        Subscription.end_date > datetime.now(UTC),
+                    )
+                    .limit(1)
+                )
+                skip_notify = skip_notify or other_active.scalar_one_or_none() is not None
+            if not skip_notify:
+                await self._send_subscription_expired_notification(user, subscription, tariff_name=_tariff_name)
+
+        logger.info("🔴 Подписка пользователя истекла и статус изменен на 'expired'", user_id=subscription.user_id)
+
+    async def _panel_keeps_alive(self, db: AsyncSession, subscription: Subscription) -> bool:
+        """Спросить панель перед гашением по своей дате.
+
+        Панель — истина (владелец, 2026-09-11): если аккаунт там активен и дата в
+        будущем, срок продлили в обход бота (руками в панели, вебхуков нет,
+        расписание раз в сутки) — берём дату и статус оттуда и подписку не гасим.
+        Панель молчит, аккаунта нет или он истёк — гасим по своей дате, как раньше.
+
+        Во время грейса (и в его хвосте) ACTIVE в панели — это оверлей грейса, а не
+        продление: его дата, сквад и лимит в бота не переносятся, подписка гасится
+        по своей дате. 2026-09-15 мониторинг принял оверлей за продление, и воркер
+        закрыл грейс «человек продлил», оставив аккаунт в скваде грейса.
+
+        Подписку перечитываем из базы ПОСЛЕ снимка панели. Список истёкших взят в
+        начале прохода, а проход идёт с запросом в панель на каждую подписку: за это
+        время воркер успевает выдать грейс, а человек — продлить. Хранилище сессий
+        фиксирует признак грейса до того, как оверлей уходит в панель, поэтому
+        признак, прочитанный после снимка, видит любой грейс, который снимок мог
+        показать. Без этого на стенде (волна истечения, 2026-09-15) оверлей
+        переносился в подписку у 5% людей, а только что продлённая подписка гасилась.
+        """
+        snapshot = await self._read_panel_before_expiry(db, subscription)
+        # Всё, на чём стоит решение гасить: свой срок и признаки грейса.
+        await db.refresh(subscription, ['status', 'end_date', *GRACE_MARKER_FIELDS])
+        now = datetime.now(UTC)
+        if not _expires_by_own_date(subscription, now=now):
+            logger.info(
+                'Подписку изменили, пока мониторинг шёл по списку, — не гасим',
+                subscription_id=subscription.id,
+                status=subscription.status,
+            )
+            return True
+        if getattr(subscription, 'grace_session_open', False):
+            logger.info(
+                'Открыт грейс — ACTIVE в панели это его оверлей, гасим по своей дате',
+                subscription_id=subscription.id,
+            )
+            return False
+        if snapshot is None or snapshot.status != 'ACTIVE' or snapshot.expire_at is None or snapshot.expire_at <= now:
+            return False
+        if panel_date_is_grace_tail(subscription, snapshot) or panel_date_is_grace_overlay(subscription, snapshot):
+            # Хвост грейса (панель ещё несколько минут ACTIVE с погашенной датой) или
+            # снимок оверлея, снятый до досрочного закрытия грейса, — не продление.
+            return False
+        from app.database.crud.transaction import get_last_subscription_payment_at
+
+        paid_at = await get_last_subscription_payment_at(db, subscription.user_id)
+        changed = project_onto_subscription(subscription, snapshot, now=now, paid_at=paid_at)
+        if changed:
+            await db.commit()
+        logger.info(
+            'Подписка жива в панели — срок взят оттуда, не гасим',
+            subscription_id=subscription.id,
+            panel_expire_at=snapshot.expire_at.isoformat(),
+            changed=sorted(changed),
+        )
+        return True
+
+    async def _read_panel_before_expiry(self, db: AsyncSession, subscription: Subscription) -> PanelSnapshot | None:
+        """Снимок аккаунта подписки в панели; ``None`` — панель молчит или аккаунта нет."""
+        service = getattr(self, 'subscription_service', None)
+        if service is None or not getattr(service, 'is_configured', False):
+            return None
+        user = getattr(subscription, 'user', None) or await get_user_by_id(db, subscription.user_id)
+        if user is None:
+            return None
+        try:
+            async with service.get_api_client() as api:
+                # С базой: аккаунт другого человека (та же почта у второй записи,
+                # #3245) не наш — его оплаченный срок себе не забираем.
+                identity = await resolve_panel_identity(
+                    api, user, subscription, multi_tariff=settings.is_multi_tariff_enabled(), db=db
+                )
+        except Exception as error:
+            logger.warning(
+                'Панель не ответила перед гашением подписки — гасим по своей дате',
+                subscription_id=subscription.id,
+                error=str(error)[:200],
+            )
+            return None
+        if identity.panel_user is None:
+            return None
+        return read_panel_user(identity.panel_user)
 
     async def update_remnawave_user(self, db: AsyncSession, subscription: Subscription) -> RemnaWaveUser | None:
         try:
@@ -631,7 +818,7 @@ class MonitoringService:
                 return None
 
             current_time = datetime.now(UTC)
-            is_active = subscription.status == SubscriptionStatus.ACTIVE.value and subscription.end_date > current_time
+            is_active = is_subscription_live(user, subscription, now=current_time)
 
             if subscription.status == SubscriptionStatus.ACTIVE.value and subscription.end_date <= current_time:
                 # Суточные подписки управляются DailySubscriptionService — не экспайрим
@@ -659,41 +846,32 @@ class MonitoringService:
                 return None
 
             async with self.subscription_service.get_api_client() as api:
-                hwid_limit = resolve_hwid_device_limit_for_payload(subscription)
-
-                update_kwargs = dict(
-                    user_id=panel_user_id,
-                    status=RemnaWaveUserStatus.ACTIVE if is_active else RemnaWaveUserStatus.DISABLED,
-                    expire_at=subscription.end_date
-                    if is_active
-                    else max(subscription.end_date, current_time + timedelta(minutes=1)),
-                    # _gb_to_bytes живёт в SubscriptionService — у MonitoringService своего
-                    # никогда не было, и self._gb_to_bytes ронял весь метод AttributeError-ом
-                    # ещё до запроса в панель (молча гасился общим except → return None).
-                    traffic_limit_bytes=self.subscription_service._gb_to_bytes(subscription.traffic_limit_gb),
-                    traffic_limit_strategy=get_traffic_reset_strategy(subscription.tariff),
-                    description=settings.format_remnawave_user_description(
-                        full_name=user.full_name, username=user.username, telegram_id=user.telegram_id
-                    ),
-                )
-
-                # Не пересылаем activeInternalSquads в рутинном sync — сквады уже назначены
-                # при создании подписки, пересылка стейловых UUID вызывает FK violation → A039
-
-                if hwid_limit is not None:
-                    update_kwargs['hwid_device_limit'] = hwid_limit
-
-                # Внешний сквад НЕ пересылаем в рутинном sync — стейловый UUID
-                # вызывает FK violation → A039. Назначается при создании подписки.
-
-                updated_user = await update_panel_user_grace_safe(
+                # Сквады и внешний сквад в рутинном проходе НЕ пересылаем:
+                # устаревший UUID даёт FK violation (A039), а назначаются они при
+                # создании подписки. Отсюда узкий набор полей.
+                result = await push_subscription(
                     api,
-                    subscription.id,
-                    **update_kwargs,
+                    user,
+                    subscription,
+                    db=db,
+                    only_fields={
+                        'status',
+                        'expire_at',
+                        'traffic_limit_bytes',
+                        'traffic_limit_strategy',
+                        'description',
+                        'hwid_device_limit',
+                    },
+                    verify_recorded_id=False,
+                    create_if_missing=False,
+                    # «Пользователя нет» разбирает ветка ниже: у неё своя проверка,
+                    # что подписку вообще стоит воскрешать.
+                    recreate_on_missing=False,
+                    update_call=lambda **kwargs: update_panel_user_grace_safe(api, subscription.id, **kwargs),
+                    now=current_time,
                 )
+                updated_user = result.panel_user
 
-                subscription.subscription_url = updated_user.subscription_url
-                subscription.subscription_crypto_link = updated_user.happ_crypto_link
                 await db.commit()
 
                 status_text = 'активным' if is_active else 'истёкшим'
@@ -711,8 +889,18 @@ class MonitoringService:
                 # RemnaWaveInvalidUserIdError сюда намеренно не попадает: битый
                 # локальный идентификатор — баг в данных бота, а не «юзера нет»,
                 # и уход в пересоздание плодил бы дубли в панели.
-                return await self.subscription_service.recreate_deleted_panel_user(db, subscription)
+                return await self.subscription_service.recreate_deleted_panel_user(db, subscription, user=user)
             logger.error('Ошибка обновления RemnaWave пользователя', error=e)
+            return None
+        except PanelAccountOwnedByAnotherUser as e:
+            # Две записи одного человека (#3245) — не сбой панели; оператор видит
+            # предупреждение поиска, а чужой аккаунт остаётся нетронутым.
+            logger.warning(
+                'Аккаунт панели закреплён за другим пользователем бота — не трогаем',
+                subscription_id=subscription.id,
+                panel_user_id=e.panel_user_id,
+                owner_user_id=e.owner_user_id,
+            )
             return None
         except Exception as e:
             logger.error('Ошибка обновления RemnaWave пользователя', error=e)
@@ -844,7 +1032,9 @@ class MonitoringService:
             return
 
         try:
-            threshold_time = datetime.now(UTC) + timedelta(hours=2)
+            warning_hours = settings.get_trial_warning_hours()
+            now = datetime.now(UTC)
+            threshold_time = now + timedelta(hours=warning_hours)
 
             result = await db.execute(
                 select(Subscription)
@@ -861,7 +1051,7 @@ class MonitoringService:
                         Subscription.status == SubscriptionStatus.ACTIVE.value,
                         Subscription.is_trial == True,
                         Subscription.end_date <= threshold_time,
-                        Subscription.end_date > datetime.now(UTC),
+                        Subscription.end_date > now,
                         User.status == UserStatus.ACTIVE.value,
                     )
                 )
@@ -878,6 +1068,7 @@ class MonitoringService:
                 if not is_subscription_expiry_enabled(user):
                     continue
 
+                # Keep the historical key: changing the warning window must not resend it.
                 if await notification_sent(db, user.id, subscription.id, 'trial_2h'):
                     continue
 
@@ -886,7 +1077,8 @@ class MonitoringService:
                     if success:
                         await record_notification(db, user.id, subscription.id, 'trial_2h')
                         logger.info(
-                            '🎁 Пользователю отправлено уведомление об окончании тестовой подписки через 2 часа',
+                            '🎁 Пользователю отправлено уведомление о скором окончании тестовой подписки',
+                            warning_hours=warning_hours,
                             telegram_id=user.telegram_id,
                         )
 
@@ -1203,12 +1395,22 @@ class MonitoringService:
             return
         if not self.bot:
             return
+        # Переключатели читаются живьём из settings (база), не из файла: выключили — этот цикл уже видит.
+        if not (
+            NotificationSettingsService.is_expired_1d_enabled()
+            or NotificationSettingsService.is_second_wave_enabled()
+            or NotificationSettingsService.is_third_wave_enabled()
+        ):
+            return
 
         try:
             now = datetime.now(UTC)
 
-            # Lookback window — don't re-check subscriptions expired more than 30 days ago
-            lookback = now - timedelta(days=30)
+            # Include the entire configured third-wave day (settings allow up to 60 days).
+            lookback_days = 30
+            if NotificationSettingsService.is_third_wave_enabled():
+                lookback_days = max(lookback_days, NotificationSettingsService.get_third_wave_trigger_days() + 1)
+            lookback = now - timedelta(days=lookback_days)
 
             result = await db.execute(
                 select(Subscription)
@@ -1458,11 +1660,8 @@ class MonitoringService:
                             ):
                                 await self.bot.send_message(
                                     chat_id=user.telegram_id,
-                                    text=(
-                                        '⚠️ <b>Автоплатёж приостановлен</b>\n\n'
-                                        'Ваша подписка была создана до введения тарифов. '
-                                        'Для работы автоплатежа необходимо выбрать тариф.\n\n'
-                                        'Перейдите в раздел «Моя подписка» → «Продлить», чтобы выбрать тариф.'
+                                    text=get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE).t(
+                                        'MONITOR_LEGACY_AUTOPAY_NOTICE', ''
                                     ),
                                     parse_mode='HTML',
                                 )
@@ -1471,8 +1670,7 @@ class MonitoringService:
                         logger.debug('Не удалось уведомить о пропуске autopay для legacy подписки', error=notify_err)
                     continue
 
-                days_before_expiry = (sub.end_date - current_time).days
-                if days_before_expiry <= min(sub.autopay_days_before or 3, 3):
+                if ends_within_days(sub.end_date, min(sub.autopay_days_before or 3, 3), current_time):
                     autopay_subscriptions.append(sub)
 
             processed_count = 0
@@ -1484,26 +1682,16 @@ class MonitoringService:
             # MissingGreenlet при sync-lazy-load, который SQLAlchemy 2.0 async
             # session не поддерживает (напр. lock_user_for_pricing c
             # populate_existing=True разгружает Subscription.user backref).
-            autopay_pairs: list[tuple[int, int]] = [(s.id, s.user_id) for s in autopay_subscriptions]
+            autopay_pairs = [(s.id, s.user_id, s.end_date) for s in autopay_subscriptions]
 
-            for sub_id_local, sub_user_id_local in autopay_pairs:
+            for sub_id_local, sub_user_id_local, expected_end_date in autopay_pairs:
                 try:
-                    # Refetch subscription с eager load user/tariff —
-                    # никаких lazy access по ходу итерации.
-                    refetch_result = await db.execute(
-                        select(Subscription)
-                        .options(
-                            selectinload(Subscription.user).options(
-                                selectinload(User.promo_group),
-                                selectinload(User.user_promo_groups).selectinload(UserPromoGroup.promo_group),
-                            ),
-                            selectinload(Subscription.tariff),
-                        )
-                        .where(Subscription.id == sub_id_local)
+                    target = await lock_autopay_target(
+                        db, sub_user_id_local, sub_id_local, expected_end_date=expected_end_date
                     )
-                    subscription = refetch_result.scalar_one_or_none()
-                    if subscription is None:
+                    if target is None:
                         continue
+                    user, subscription = target
 
                     from app.database.crud.subscription import is_recently_updated_by_webhook
 
@@ -1512,10 +1700,6 @@ class MonitoringService:
                             'Пропуск автоплатежа подписки : обновлена вебхуком недавно',
                             subscription_id=subscription.id,
                         )
-                        continue
-
-                    user = subscription.user
-                    if not user:
                         continue
 
                     user_identifier = user.telegram_id or f'email:{user.id}'
@@ -1538,10 +1722,7 @@ class MonitoringService:
                     )
 
                     try:
-                        from app.database.crud.user import lock_user_for_pricing
                         from app.services.pricing_engine import pricing_engine
-
-                        user = await lock_user_for_pricing(db, user.id)
 
                         pricing = await pricing_engine.calculate_renewal_price(
                             db,
@@ -1560,7 +1741,12 @@ class MonitoringService:
                         failed_count += 1
                         continue
 
-                    if renewal_cost <= 0:
+                    # Ноль сам по себе не повод отказать: бесплатный период —
+                    # штатная настройка тарифа, и подписку на нём покупают как
+                    # любую другую. Отказ остаётся для случая, ради которого
+                    # проверка и появилась, — цена периода не проставлена вовсе.
+                    autopay_period_is_priced = bool(tariff and tariff.has_configured_price_for_period(autopay_period))
+                    if renewal_cost <= 0 and not autopay_period_is_priced:
                         logger.warning(
                             'Нулевая стоимость автопродления, пропускаем',
                             subscription_id=subscription.id,
@@ -1587,109 +1773,81 @@ class MonitoringService:
                             'Автопродление подписки',
                             consume_promo_offer=promo_discount_percent > 0,
                             mark_as_paid_subscription=True,
+                            commit=False,
                         )
 
                         if success:
-                            # subtract_user_balance мог оставить сессию в expired state
-                            # (напр. rollback внутри log_promo_offer_action при consume_promo_offer).
-                            # Перезагружаем subscription с eager-загрузкой user/tariff, чтобы
-                            # избежать MissingGreenlet на последующих обращениях к subscription.*
-                            refetch_result = await db.execute(
-                                select(Subscription)
-                                .options(
-                                    selectinload(Subscription.user),
-                                    selectinload(Subscription.tariff),
-                                )
-                                .where(Subscription.id == subscription.id)
-                            )
-                            refreshed_subscription = refetch_result.scalar_one_or_none()
-                            if refreshed_subscription is None:
-                                logger.warning(
-                                    'Подписка пропала после списания — пропускаем шаги продления',
-                                    subscription_id=subscription.id,
-                                    user_id=user.id,
-                                )
-                                processed_count += 1
-                                self._notified_users.add(autopay_key)
-                                continue
-                            subscription = refreshed_subscription
+                            from app.database.crud.transaction import create_transaction, emit_transaction_side_effects
+                            from app.database.models import PaymentMethod, TransactionType
 
-                            # extend_subscription сам обработает EXPIRED→ACTIVE переход
-                            # (проверяет status + end_date для определения was_expired)
-                            if subscription.status == SubscriptionStatus.EXPIRED.value:
-                                logger.info(
-                                    '🔄 Autopay: продление EXPIRED подписки (восстановление)',
-                                    subscription_id=subscription.id,
-                                    user_id=user.id,
-                                )
                             old_end_date = subscription.end_date
+                            await extend_subscription(
+                                db,
+                                subscription,
+                                autopay_period,
+                                paid_traffic_reset=settings.RESET_TRAFFIC_ON_PAYMENT,
+                                commit=False,
+                            )
+                            description = f'Автопродление подписки на {autopay_period} дней'
+                            transaction = await create_transaction(
+                                db=db,
+                                user_id=user.id,
+                                type=TransactionType.SUBSCRIPTION_PAYMENT,
+                                amount_kopeks=charge_amount,
+                                description=description,
+                                payment_method=PaymentMethod.BALANCE,
+                                commit=False,
+                            )
+                            # Debit, expiry and ledger become durable together. No
+                            # other worker can charge this due cycle in between.
+                            await db.commit()
+                            await emit_transaction_side_effects(
+                                db,
+                                transaction,
+                                amount_kopeks=charge_amount,
+                                user_id=sub_user_id_local,
+                                type=TransactionType.SUBSCRIPTION_PAYMENT,
+                                payment_method=PaymentMethod.BALANCE,
+                                description=description,
+                            )
                             try:
-                                await extend_subscription(db, subscription, autopay_period)
-                            except Exception as extend_exc:
-                                # Баланс уже списан и закоммичен в subtract_user_balance выше.
-                                # Само продление упало → компенсирующий возврат, иначе деньги
-                                # пропадают без продления (как и делает _auto_extend_subscription).
-                                logger.error(
-                                    '🔴 Автопродление: extend_subscription упал — возвращаю списанное',
-                                    user_id=user.id,
-                                    subscription_id=subscription.id,
-                                    exc=extend_exc,
-                                )
-                                try:
-                                    from app.database.crud.user import add_user_balance
-                                    from app.database.models import TransactionType as _TxType
+                                from app.services.payment.lava import shift_lava_next_charge_after_manual_extension
 
-                                    await add_user_balance(
-                                        db,
-                                        user,
-                                        charge_amount,
-                                        'Возврат: автопродление не удалось',
-                                        transaction_type=_TxType.REFUND,
-                                        create_transaction=True,
-                                    )
-                                except Exception as refund_exc:
-                                    logger.critical(
-                                        '🔴🔴 Автопродление: НЕ УДАЛОСЬ вернуть списанное — нужно ручное вмешательство',
-                                        user_id=user.id,
-                                        charge_amount=charge_amount,
-                                        exc=refund_exc,
-                                    )
-                                failed_count += 1
-                                continue
+                                await shift_lava_next_charge_after_manual_extension(db, sub_id_local, autopay_period)
+                            except Exception as lava_error:
+                                logger.warning('Could not shift Lava charge after autopay', error=lava_error)
 
-                            # Синк панели — лучшее-усилие: продление уже в БД, при сбое не возвращаем,
-                            # а полагаемся на очередь повтора синка.
+                            await db.refresh(user)
+                            await db.refresh(subscription)
                             try:
-                                await self.subscription_service.update_remnawave_user(
+                                result = await self.subscription_service.update_remnawave_user(
                                     db,
                                     subscription,
                                     reset_traffic=settings.RESET_TRAFFIC_ON_PAYMENT,
                                     reset_reason='автопродление подписки',
                                 )
                             except Exception as sync_exc:
+                                result = None
                                 logger.error(
-                                    'Автопродление: ошибка синка RemnaWave (продление уже применено в БД)',
-                                    user_id=user.id,
-                                    subscription_id=subscription.id,
-                                    exc=sync_exc,
+                                    'Autopay panel sync failed after commit',
+                                    subscription_id=sub_id_local,
+                                    error=sync_exc,
                                 )
+                            # Panel service may rollback and expire ORM even when
+                            # returning None. Money and ledger were committed above.
+                            await db.refresh(user)
+                            await db.refresh(subscription)
+                            await db.refresh(transaction)
+                            if result is None:
+                                from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-                            # Создаём транзакцию, чтобы автопродление было видно в статистике и карточке пользователя
-                            try:
-                                from app.database.crud.transaction import create_transaction
-                                from app.database.models import PaymentMethod, TransactionType
-
-                                transaction = await create_transaction(
-                                    db=db,
-                                    user_id=user.id,
-                                    type=TransactionType.SUBSCRIPTION_PAYMENT,
-                                    amount_kopeks=charge_amount,
-                                    description=f'Автопродление подписки на {autopay_period} дней',
-                                    payment_method=PaymentMethod.BALANCE,
+                                remnawave_retry_queue.enqueue(
+                                    subscription_id=sub_id_local,
+                                    user_id=sub_user_id_local,
+                                    action='update',
+                                    reset_traffic=settings.RESET_TRAFFIC_ON_PAYMENT,
+                                    reset_reason='автопродление подписки',
                                 )
-                            except Exception as exc:
-                                logger.warning('Не удалось создать транзакцию автопродления', user_id=user.id, exc=exc)
-                                transaction = None
 
                             # Отправляем уведомление администраторам
                             try:
@@ -1734,7 +1892,7 @@ class MonitoringService:
                             processed_count += 1
                             self._notified_users.add(autopay_key)
                             logger.info(
-                                '💳 Автопродление подписки пользователя успешно (списано , скидка %)',
+                                '💳 Автопродление подписки прошло успешно',
                                 user_identifier=user_identifier,
                                 charge_amount=charge_amount,
                                 promo_discount_percent=promo_discount_percent,
@@ -1776,6 +1934,9 @@ class MonitoringService:
                             rollback_error=rollback_error,
                         )
                     continue
+                finally:
+                    # Also release locks on eligibility/price/balance early exits.
+                    await db.rollback()
 
             if processed_count > 0 or failed_count > 0:
                 await self._log_monitoring_event(
@@ -1798,27 +1959,25 @@ class MonitoringService:
                     notification_type=NotificationType.SUBSCRIPTION_EXPIRED,
                     context={'tariff_name': tariff_name or ''},
                 )
+            texts = get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
             tariff_label = ''
             if settings.is_multi_tariff_enabled():
                 if tariff_name:
-                    tariff_label = f' «{tariff_name}»'
+                    tariff_label = f' «{html.escape(tariff_name)}»'
                 elif hasattr(subscription, 'tariff') and subscription.tariff:
-                    tariff_label = f' «{subscription.tariff.name}»'
-            message = f"""
-⛔ <b>Подписка{tariff_label} истекла</b>
-
-Ваша подписка истекла. Для восстановления доступа продлите подписку.
-
-🔧 Доступ к серверам заблокирован до продления.
-"""
+                    tariff_label = f' «{html.escape(subscription.tariff.name)}»'
+            message = texts.t('MONITOR_SUBSCRIPTION_EXPIRED', '').format(tariff_label=tariff_label)
 
             from aiogram.types import InlineKeyboardMarkup
 
-            extend_callback = f'se:{subscription.id}' if settings.is_multi_tariff_enabled() else 'subscription_extend'
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [build_miniapp_or_callback_button(text='💎 Продлить подписку', callback_data=extend_callback)],
-                    [build_miniapp_or_callback_button(text='💳 Пополнить баланс', callback_data='balance_topup')],
+                    [build_subscription_extend_button(texts.t('SUBSCRIPTION_EXTEND', ''), subscription.id)],
+                    [
+                        build_miniapp_or_callback_button(
+                            text=texts.t('BALANCE_TOPUP', ''), callback_data='balance_topup'
+                        )
+                    ],
                 ]
             )
 
@@ -1912,7 +2071,6 @@ class MonitoringService:
 
             from aiogram.types import InlineKeyboardMarkup
 
-            extend_callback = f'se:{subscription.id}' if settings.is_multi_tariff_enabled() else 'subscription_extend'
             sub_btn_text = texts.t(
                 'BTN_MY_SUBSCRIPTIONS' if settings.is_multi_tariff_enabled() else 'BTN_MY_SUBSCRIPTION',
                 '📱 Мои подписки' if settings.is_multi_tariff_enabled() else '📱 Моя подписка',
@@ -1920,10 +2078,9 @@ class MonitoringService:
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        build_miniapp_or_callback_button(
-                            text=texts.t('BTN_RENEW_SUBSCRIPTION', '⏰ Продлить подписку'),
-                            callback_data=extend_callback,
-                            cabinet_path='/subscription',
+                        build_subscription_extend_button(
+                            texts.t('BTN_RENEW_SUBSCRIPTION', '⏰ Продлить подписку'),
+                            subscription.id,
                         )
                     ],
                     [
@@ -1972,28 +2129,29 @@ class MonitoringService:
                     notification_type=NotificationType.WINBACK_TRIAL_ENDING,
                     context={},
                 )
-            get_texts(user.language)
+            texts = get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
 
             tariff_label = ''
             if settings.is_multi_tariff_enabled() and hasattr(subscription, 'tariff') and subscription.tariff:
-                tariff_label = f' «{subscription.tariff.name}»'
-            message = f"""
-🎁 <b>Тестовая подписка{tariff_label} скоро закончится!</b>
-
-Ваша тестовая подписка истекает через 2 часа.
-
-💎 <b>Не хотите остаться без VPN?</b>
-Переходите на полную подписку!
-
-⚡️ Успейте оформить до окончания тестового периода!
-"""
+                tariff_label = f' «{html.escape(subscription.tariff.name)}»'
+            message = texts.t('MONITOR_TRIAL_ENDING', '').format(
+                tariff_label=tariff_label, hours=settings.get_trial_warning_hours()
+            )
 
             from aiogram.types import InlineKeyboardMarkup
 
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [build_miniapp_or_callback_button(text='💎 Купить подписку', callback_data='menu_buy')],
-                    [build_miniapp_or_callback_button(text='💰 Пополнить баланс', callback_data='balance_topup')],
+                    [
+                        build_miniapp_or_callback_button(
+                            text=texts.t('MENU_BUY_SUBSCRIPTION', ''), callback_data='menu_buy'
+                        )
+                    ],
+                    [
+                        build_miniapp_or_callback_button(
+                            text=texts.t('BALANCE_TOPUP', ''), callback_data='balance_topup'
+                        )
+                    ],
                 ]
             )
 
@@ -2145,14 +2303,12 @@ class MonitoringService:
 
             from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-            extend_callback = f'se:{subscription.id}' if settings.is_multi_tariff_enabled() else 'subscription_extend'
-
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        build_miniapp_or_callback_button(
-                            text=texts.t('SUBSCRIPTION_EXTEND', '💎 Продлить подписку'),
-                            callback_data=extend_callback,
+                        build_subscription_extend_button(
+                            texts.t('SUBSCRIPTION_EXTEND', '💎 Продлить подписку'),
+                            subscription.id,
                         )
                     ],
                     [
@@ -2252,19 +2408,18 @@ class MonitoringService:
 
             from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-            extend_callback = f'se:{subscription.id}' if settings.is_multi_tariff_enabled() else 'subscription_extend'
-
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
                         build_miniapp_or_callback_button(
-                            text='🎁 Получить скидку', callback_data=f'claim_discount_{offer_id}'
+                            text=texts.t('ADMIN_MONITORING_UI_BUILD_NOTIFICATION_PREVIEW_MESSAGE_019', ''),
+                            callback_data=f'claim_discount_{offer_id}',
                         )
                     ],
                     [
-                        build_miniapp_or_callback_button(
-                            text=texts.t('SUBSCRIPTION_EXTEND', '💎 Продлить подписку'),
-                            callback_data=extend_callback,
+                        build_subscription_extend_button(
+                            texts.t('SUBSCRIPTION_EXTEND', '💎 Продлить подписку'),
+                            subscription.id,
                         )
                     ],
                     [
@@ -2317,10 +2472,10 @@ class MonitoringService:
                 and hasattr(subscription, 'tariff')
                 and subscription.tariff
             ):
-                tariff_label = f' «{subscription.tariff.name}»'
+                tariff_label = f' «{html.escape(subscription.tariff.name)}»'
             message = texts.AUTOPAY_SUCCESS.format(days=days, amount=settings.format_price(amount))
             if tariff_label:
-                message += f'\n📦 Тариф:{tariff_label}'
+                message += texts.t('MONITOR_TARIFF_LINE', '').format(tariff_label=tariff_label)
             await self._send_message_with_logo(
                 chat_id=user.telegram_id,
                 text=message,
@@ -2368,14 +2523,24 @@ class MonitoringService:
                 and hasattr(subscription, 'tariff')
                 and subscription.tariff
             ):
-                message += f'\n📦 Тариф: «{subscription.tariff.name}»'
+                message += texts.t('MONITOR_TARIFF_LINE', '').format(
+                    tariff_label=f' «{html.escape(subscription.tariff.name)}»'
+                )
 
             from aiogram.types import InlineKeyboardMarkup
 
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [build_miniapp_or_callback_button(text='💳 Пополнить баланс', callback_data='balance_topup')],
-                    [build_miniapp_or_callback_button(text='📱 Моя подписка', callback_data='menu_subscription')],
+                    [
+                        build_miniapp_or_callback_button(
+                            text=texts.t('BALANCE_TOPUP', ''), callback_data='balance_topup'
+                        )
+                    ],
+                    [
+                        build_miniapp_or_callback_button(
+                            text=texts.t('MY_SUBSCRIPTION_BUTTON', ''), callback_data='menu_subscription'
+                        )
+                    ],
                 ]
             )
 
@@ -2750,6 +2915,16 @@ class MonitoringService:
                 is_success=False,
             )
 
+    async def _reconcile_payhot_subscriptions(self, db):
+        # Disabled enrollment must not stop cancellation or already accepted delivery.
+        from app.services.payhot_recurrent_service import reconcile_payhot_agreements
+
+        try:
+            await reconcile_payhot_agreements(db, bot=self.bot)
+        except Exception:
+            await db.rollback()
+            logger.warning('HOT Pay recurring reconciliation unavailable')
+
     async def _reconcile_platega_subscriptions(self, db: AsyncSession):
         """Safety net for Platega SBP-подписок: сверяет локальный статус с
         Platega, если коллбек потерялся или запись зависла в PENDING; добивает
@@ -2971,6 +3146,111 @@ class MonitoringService:
         except Exception as e:
             logger.warning('Ошибка реконсиляции Lava-подписок', error=e)
 
+    async def _reconcile_cashera_subscriptions(self, db: AsyncSession):
+        """Safety net для подписок Cashera — зеркало Platega/Lava-реконсиляции.
+
+        Сверяет локальный статус со статусом Cashera (потерянные вебхуки, зависший
+        PENDING), доначисляет оплаченные списания, чей вебхук не дошёл (у Cashera
+        есть история /charges — в отличие от Lava), и добивает недошедшие отмены.
+
+        НЕ гейтится CASHERA_RECURRENT_ENABLED намеренно: выключение фичи не
+        останавливает существующие привязки.
+        """
+        try:
+            if not settings.is_cashera_enabled():
+                return
+
+            from app.database.crud import cashera_subscription as sub_crud
+            from app.services.cashera_recurrent import cashera_reconcile_decision, normalize_remote_status
+            from app.services.cashera_service import CasheraAPIError, cashera_service
+            from app.services.payment.cashera import _CasheraRecurrentAgent
+
+            agent = _CasheraRecurrentAgent(self.bot)
+            records = await sub_crud.list_cashera_subscriptions_by_statuses(db, ['PENDING', 'ACTIVE', 'PAST_DUE'])
+
+            for record in records:
+                try:
+                    remote_missing = True
+                    remote_status = None
+                    if record.cashera_subscription_uuid:
+                        try:
+                            payload = await cashera_service.get_subscription(record.cashera_subscription_uuid)
+                            remote_status = normalize_remote_status(payload.get('status'))
+                            remote_missing = remote_status is None
+                        except CasheraAPIError as api_error:
+                            # 404 = провайдер достоверно не знает подписку; прочее — временно.
+                            remote_missing = api_error.status_code == 404
+                        except Exception:
+                            remote_missing = False
+
+                    if record.status in ('ACTIVE', 'PAST_DUE'):
+                        await agent.replay_missed_cashera_charges(db, record.id)
+                        await db.refresh(record)
+
+                    age_minutes = (
+                        (datetime.now(UTC) - record.created_at).total_seconds() / 60
+                        if record.created_at is not None
+                        else 0.0
+                    )
+                    new_status = cashera_reconcile_decision(
+                        record.status, remote_status, age_minutes, remote_missing=remote_missing
+                    )
+                    if new_status and new_status != record.status:
+                        previous_status = record.status
+                        await sub_crud.update_cashera_subscription(
+                            db, record, status=new_status, remote_status=remote_status
+                        )
+                        logger.info(
+                            'Подписка Cashera реконсилирована',
+                            local_id=record.id,
+                            cashera_uuid=record.cashera_subscription_uuid,
+                            old_status=previous_status,
+                            new_status=new_status,
+                            remote_status=remote_status,
+                        )
+                        if new_status == 'FAILED' and record.cashera_subscription_uuid:
+                            # Не дождались подтверждения — гасим и у провайдера, чтобы
+                            # поздно подтверждённая ссылка не начала списывать.
+                            try:
+                                await cashera_service.cancel_subscription(record.cashera_subscription_uuid)
+                            except Exception as cancel_error:
+                                logger.warning(
+                                    'Cashera: не удалось отменить неподтверждённую подписку у провайдера',
+                                    record_id=record.id,
+                                    error=cancel_error,
+                                )
+                except Exception as record_error:
+                    logger.warning(
+                        'Не удалось реконсилировать подписку Cashera',
+                        local_id=getattr(record, 'id', None),
+                        error=record_error,
+                    )
+
+            # Свип недавних отмен: локальный CANCELLED мог не дойти до Cashera.
+            cancelled_records = await sub_crud.list_recently_cancelled_cashera_subscriptions(
+                db, datetime.now(UTC) - timedelta(days=30)
+            )
+            for record in cancelled_records:
+                try:
+                    payload = await cashera_service.get_subscription(record.cashera_subscription_uuid)
+                    remote_status = normalize_remote_status(payload.get('status'))
+                    if remote_status in (None, 'cancelled', 'failed'):
+                        continue
+                    await cashera_service.cancel_subscription(record.cashera_subscription_uuid)
+                    logger.warning(
+                        'Подписка Cashera осталась активной после локальной отмены — повторил отмену',
+                        local_id=record.id,
+                        remote_status=remote_status,
+                    )
+                except Exception as record_error:
+                    logger.warning(
+                        'Не удалось досверить отменённую подписку Cashera',
+                        local_id=getattr(record, 'id', None),
+                        error=record_error,
+                    )
+        except Exception as e:
+            logger.warning('Ошибка реконсиляции подписок Cashera', error=e)
+
     async def _check_ticket_sla(self, db: AsyncSession):
         try:
             # Quick guards
@@ -3086,6 +3366,145 @@ class MonitoringService:
             except Exception as e:
                 logger.error('Ошибка в SLA-цикле', error=e)
             await asyncio.sleep(interval_seconds)
+
+    async def _check_withdrawal_reminders(self, db: AsyncSession) -> int:
+        """Напоминает админам о заявках на вывод, которые ждут решения дольше лимита.
+
+        Механика повторяет SLA тикетов (_check_ticket_sla): заявка в статусе pending
+        старше REFERRAL_WITHDRAWAL_REMINDER_MINUTES получает напоминание, следующее —
+        не раньше чем через REFERRAL_WITHDRAWAL_REMINDER_COOLDOWN_MINUTES. Решение по
+        заявке меняет статус, и напоминания прекращаются сами. Возвращает число
+        отправленных напоминаний.
+        """
+        try:
+            if not settings.REFERRAL_WITHDRAWAL_REMINDER_ENABLED:
+                return 0
+            if not self.bot:
+                return 0
+            if not settings.is_admin_notifications_enabled():
+                return 0
+
+            wait_minutes = max(1, int(settings.REFERRAL_WITHDRAWAL_REMINDER_MINUTES))
+            cooldown_minutes = max(1, int(settings.REFERRAL_WITHDRAWAL_REMINDER_COOLDOWN_MINUTES))
+            now = datetime.now(UTC)
+            stale_before = now - timedelta(minutes=wait_minutes)
+            cooldown_before = now - timedelta(minutes=cooldown_minutes)
+
+            result = await db.execute(
+                select(WithdrawalRequest)
+                .options(selectinload(WithdrawalRequest.user))
+                .where(
+                    and_(
+                        WithdrawalRequest.status == WithdrawalRequestStatus.PENDING.value,
+                        WithdrawalRequest.created_at <= stale_before,
+                        or_(
+                            WithdrawalRequest.last_reminder_at.is_(None),
+                            WithdrawalRequest.last_reminder_at <= cooldown_before,
+                        ),
+                    )
+                )
+                .order_by(WithdrawalRequest.created_at.asc())
+            )
+            requests = result.scalars().all()
+            if not requests:
+                return 0
+
+            from app.services.admin_notification_service import AdminNotificationService
+
+            service = AdminNotificationService(self.bot)
+            reminders_sent = 0
+            for request in requests:
+                try:
+                    waited_minutes = max(0, int((now - request.created_at).total_seconds() // 60))
+                    sent = await service.send_withdrawal_pending_reminder(request, waited_minutes)
+                    if sent:
+                        request.last_reminder_at = now
+                        reminders_sent += 1
+                        # commit после каждой, чтобы при падении не задвоить напоминание
+                        await db.commit()
+                except Exception as notify_error:
+                    logger.error(
+                        'Ошибка отправки напоминания о заявке на вывод',
+                        request_id=request.id,
+                        notify_error=notify_error,
+                    )
+
+            if reminders_sent > 0:
+                await self._log_monitoring_event(
+                    db,
+                    'withdrawal_reminders_sent',
+                    f'Отправлено {reminders_sent} напоминаний о заявках на вывод',
+                    {'count': reminders_sent},
+                )
+            return reminders_sent
+        except Exception as e:
+            logger.error('Ошибка проверки заявок на вывод без решения', error=e)
+            return 0
+
+    async def _withdrawal_reminder_loop(self):
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as db:
+                    try:
+                        await self._check_withdrawal_reminders(db)
+                        await db.commit()
+                    except Exception as e:
+                        logger.error('Ошибка в проверке заявок на вывод', error=e)
+                        await db.rollback()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error('Ошибка в цикле напоминаний о заявках на вывод', error=e)
+            # Интервал читается на каждом круге: правка из кабинета применяется без перезапуска
+            try:
+                interval_seconds = max(10, int(settings.REFERRAL_WITHDRAWAL_REMINDER_CHECK_INTERVAL_SECONDS))
+            except Exception:
+                interval_seconds = 60
+            await asyncio.sleep(interval_seconds)
+
+    async def _user_reminder_loop(self):
+        from app.services.user_reminders.dispatcher import bot_delivery, run_reminder_pass
+
+        deliver = bot_delivery(notification_delivery_service)
+        while self.is_running:
+            try:
+                if self.bot:
+                    async with AsyncSessionLocal() as db:
+                        try:
+                            await run_reminder_pass(db, self.bot, deliver=deliver)
+                        except Exception as e:
+                            # warning, не error: сбой одного прохода не повод писать в админ-чат
+                            logger.warning('Сбой прохода напоминаний пользователям', error=str(e))
+                            await db.rollback()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning('Ошибка в цикле напоминаний пользователям', error=str(e))
+            try:
+                interval_seconds = max(1, int(settings.USER_REMINDERS_CHECK_INTERVAL_MINUTES)) * 60
+            except Exception:
+                interval_seconds = 900
+            await asyncio.sleep(interval_seconds)
+
+    async def _device_overflow_loop(self):
+        from app.services.device_limit_overflow import check_device_limit_overflows
+
+        # Первый проход не сразу после старта: бот поднимается вместе с остальными
+        # фоновыми задачами, а сутки ничего не решают.
+        await asyncio.sleep(DEVICE_OVERFLOW_FIRST_CHECK_DELAY_SECONDS)
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as db:
+                    try:
+                        await check_device_limit_overflows(db, self.bot)
+                    except Exception as e:
+                        logger.warning('Сбой проверки превышения лимита устройств', error=str(e))
+                        await db.rollback()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning('Ошибка в цикле проверки превышения лимита устройств', error=str(e))
+            await asyncio.sleep(DEVICE_OVERFLOW_CHECK_INTERVAL_SECONDS)
 
     async def _log_monitoring_event(
         self, db: AsyncSession, event_type: str, message: str, data: dict[str, Any] = None, is_success: bool = True

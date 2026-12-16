@@ -14,6 +14,8 @@ from app.services.public_offer_service import PublicOfferService
 from app.states import AdminStates
 from app.utils.decorators import admin_required, error_handler
 from app.utils.display_mode import display_mode_label
+from app.utils.telegram_html import stored_html_to_telegram_pages
+from app.utils.timezone import format_local_datetime
 from app.utils.validators import get_html_help_text, validate_html_tags
 
 
@@ -24,7 +26,7 @@ def _format_timestamp(value: datetime | None) -> str:
     if not value:
         return ''
     try:
-        return value.strftime('%d.%m.%Y %H:%M')
+        return format_local_datetime(value, '%d.%m.%Y %H:%M')
     except Exception:
         return ''
 
@@ -167,7 +169,7 @@ async def _build_overview(
                 text=texts.t(
                     'ADMIN_PUBLIC_OFFER_DISPLAY_MODE_BUTTON',
                     '👁 Отображение: {mode}',
-                ).format(mode=display_mode_label(settings.PUBLIC_OFFER_DISPLAY_MODE)),
+                ).format(mode=display_mode_label(settings.PUBLIC_OFFER_DISPLAY_MODE, language=db_user.language)),
                 callback_data='admin_public_offer_display_mode',
             )
         ]
@@ -249,7 +251,7 @@ async def cycle_public_offer_display_mode(
     db: AsyncSession,
 ):
     texts = get_texts(db_user.language)
-    new_mode = await cycle_display_mode_setting(callback, db, 'PUBLIC_OFFER_DISPLAY_MODE')
+    new_mode = await cycle_display_mode_setting(callback, db, 'PUBLIC_OFFER_DISPLAY_MODE', language=db_user.language)
     if new_mode is None:
         return
 
@@ -262,7 +264,7 @@ async def cycle_public_offer_display_mode(
         texts.t(
             'ADMIN_DISPLAY_MODE_CHANGED',
             'Отображение: {mode}',
-        ).format(mode=display_mode_label(new_mode))
+        ).format(mode=display_mode_label(new_mode, language=db_user.language))
     )
 
 
@@ -439,12 +441,9 @@ async def view_public_offer(
         )
         return
 
-    content = offer.content.strip()
+    # Как и на пользовательском экране: сырой HTML с <p> Telegram не разберёт.
     max_length = 3800
-    pages = PublicOfferService.split_content_into_pages(
-        content,
-        max_length=max_length,
-    )
+    pages = stored_html_to_telegram_pages(offer.content, max_length=max_length)
 
     if not pages:
         await callback.answer(

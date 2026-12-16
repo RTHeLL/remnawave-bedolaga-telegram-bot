@@ -55,6 +55,7 @@ def _configure_gate(monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> None:
 def _subscription(**overrides) -> SimpleNamespace:
     base = dict(
         id=42,
+        remnawave_id=None,
         status='active',
         is_trial=False,
         start_date=None,
@@ -64,6 +65,8 @@ def _subscription(**overrides) -> SimpleNamespace:
         device_limit=1,
         tariff_id=None,
         autopay_enabled=False,
+        grace_session_open=False,
+        grace_overlay_expire_at=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)

@@ -18,6 +18,9 @@ class GiftConfigTariffPeriod(BaseModel):
     price_label: str
     original_price_kopeks: int | None = None
     discount_percent: int | None = None
+    # Период, отмеченный оператором как самый выгодный: кабинет обводит его
+    # рамкой и выбирает сразу, вместо первого по счёту.
+    is_highlighted: bool = False
 
 
 class GiftConfigTariff(BaseModel):
@@ -27,6 +30,8 @@ class GiftConfigTariff(BaseModel):
     traffic_limit_gb: int
     device_limit: int
     periods: list[GiftConfigTariffPeriod]
+    # Тариф, отмеченный оператором как выгодный.
+    is_highlighted: bool = False
 
 
 class GiftConfigPaymentMethod(BaseModel):
@@ -51,6 +56,14 @@ class GiftConfigResponse(BaseModel):
 
 
 class GiftPurchaseRequest(BaseModel):
+    @model_validator(mode='after')
+    def require_payhot_phone(self):
+        if (self.payment_method == 'payhot_sberpay') and not self.payment_phone:
+            raise ValueError('SberPay requires your bank-linked phone in +7XXXXXXXXXX format')
+        return self
+
+    payment_phone: str | None = Field(default=None, pattern=r'^\+7[0-9]{10}$', max_length=12)
+
     tariff_id: int = Field(gt=0)
     period_days: int = Field(gt=0, le=3650)
     recipient_type: str | None = Field(default=None, pattern=r'^(email|telegram)$')
@@ -71,6 +84,9 @@ class GiftPurchaseResponse(BaseModel):
     purchase_token: str
     payment_url: str | None = None
     warning: str | None = None
+    gift_code: str | None = None
+    bot_claim_url: str | None = None
+    cabinet_claim_url: str | None = None
 
 
 class GiftPurchaseStatusResponse(BaseModel):
@@ -84,6 +100,9 @@ class GiftPurchaseStatusResponse(BaseModel):
     tariff_name: str | None = None
     period_days: int | None = None
     warning: str | None = None
+    gift_code: str | None = None
+    bot_claim_url: str | None = None
+    cabinet_claim_url: str | None = None
 
 
 class PendingGiftResponse(BaseModel):
@@ -107,6 +126,9 @@ class SentGiftResponse(BaseModel):
     gift_message: str | None = None
     activated_by_username: str | None = None
     created_at: datetime | None = None
+    gift_code: str | None = None
+    bot_claim_url: str | None = None
+    cabinet_claim_url: str | None = None
 
 
 class ReceivedGiftResponse(BaseModel):
@@ -123,7 +145,7 @@ class ReceivedGiftResponse(BaseModel):
 
 
 class ActivateGiftRequest(BaseModel):
-    code: str = Field(min_length=1, max_length=100)
+    code: str = Field(min_length=1, max_length=255)
 
 
 class ActivateGiftResponse(BaseModel):

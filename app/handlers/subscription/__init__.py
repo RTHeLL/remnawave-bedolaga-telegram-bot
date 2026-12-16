@@ -2,6 +2,8 @@
 
 from .autopay import (
     handle_autopay_menu,
+    handle_cashera_recurring_cancel,
+    handle_cashera_recurring_enable,
     handle_confirm_unlink,
     handle_saved_cards_list,
     handle_sbp_recurring_cancel,
@@ -65,6 +67,20 @@ from .devices import (
     show_device_connection_help,
     show_devices_page,
 )
+from .gift import (
+    handle_gift_activation_cancel,
+    handle_gift_back_periods,
+    handle_gift_back_tariffs,
+    handle_gift_cancel,
+    handle_gift_catalog,
+    handle_gift_code_input,
+    handle_gift_confirm,
+    handle_gift_enter_code,
+    handle_gift_period_select,
+    handle_gift_tariff_select,
+    handle_return_to_gift_cart,
+    register_gift_handlers,
+)
 from .happ import (
     handle_happ_download_back,
     handle_happ_download_close,
@@ -74,6 +90,7 @@ from .happ import (
 from .links import (
     handle_connect_subscription,
     handle_open_subscription_link,
+    handle_subscription_mirrors,
 )
 from .my_subscriptions import (
     handle_subscription_delete_confirm,
@@ -174,6 +191,8 @@ __all__ = [
     'handle_all_devices_reset_from_management',
     'handle_app_selection',
     'handle_autopay_menu',
+    'handle_cashera_recurring_cancel',
+    'handle_cashera_recurring_enable',
     'handle_change_devices',
     'handle_confirm_unlink',
     'handle_connect_subscription',
@@ -181,6 +200,16 @@ __all__ = [
     'handle_device_management',
     'handle_devices_page',
     'handle_extend_subscription',
+    'handle_gift_activation_cancel',
+    'handle_gift_back_periods',
+    'handle_gift_back_tariffs',
+    'handle_gift_cancel',
+    'handle_gift_catalog',
+    'handle_gift_code_input',
+    'handle_gift_confirm',
+    'handle_gift_enter_code',
+    'handle_gift_period_select',
+    'handle_gift_tariff_select',
     'handle_happ_download_back',
     'handle_happ_download_close',
     'handle_happ_download_platform_choice',
@@ -191,6 +220,7 @@ __all__ = [
     'handle_promo_offer_close',
     'handle_reset_devices',
     'handle_reset_traffic',
+    'handle_return_to_gift_cart',
     'handle_saved_cards_list',
     'handle_sbp_recurring_cancel',
     'handle_sbp_recurring_enable',
@@ -204,6 +234,7 @@ __all__ = [
     'handle_subscription_devices',
     'handle_subscription_extend',
     'handle_subscription_link',
+    'handle_subscription_mirrors',
     'handle_subscription_settings',
     'handle_subscription_traffic',
     'handle_switch_traffic',
@@ -212,6 +243,7 @@ __all__ = [
     'load_app_config_async',
     'normalize_app',
     'refresh_traffic_config',
+    'register_gift_handlers',
     'register_handlers',
     'render_guide_blocks',
     'resolve_button_url',

@@ -22,6 +22,7 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.database.models import (
+    CasheraSubscription,
     DiscountOffer,
     LavaSubscription,
     PlategaSubscription,
@@ -48,6 +49,7 @@ TABLES = (
     TrafficPurchase.__table__,
     PlategaSubscription.__table__,
     LavaSubscription.__table__,
+    CasheraSubscription.__table__,
     SentNotification.__table__,
     SubscriptionEvent.__table__,
     SubscriptionServer.__table__,
@@ -178,7 +180,7 @@ class _PanelSpy:
         from app.services.remnawave_webhook_service import RemnaWaveWebhookService
         from app.services.subscription_service import SubscriptionService
 
-        async def fake_delete(_self, panel_user_id):
+        async def fake_delete(_self, panel_user_id, db=None):
             self.deleted.append(panel_user_id)
             self.order.append('panel_delete')
             return True
@@ -213,6 +215,9 @@ class _PanelSpy:
             'app.services.payment.platega.cancel_platega_recurring_for_subscription_safe', _record('platega')
         )
         monkeypatch.setattr('app.services.payment.lava.cancel_lava_recurring_for_subscription_safe', _record('lava'))
+        monkeypatch.setattr(
+            'app.services.cashera_recurring_cancel.cancel_cashera_recurring_for_subscription_safe', _record('cashera')
+        )
         monkeypatch.setattr(deletion, 'decrement_subscription_server_counts', fake_decrement)
 
 
@@ -340,4 +345,39 @@ async def test_step_order_is_pinned(monkeypatch):
 
         await deletion.delete_subscription_record(db, target, deleted_by='user')
 
-    assert spy.order == ['grace', 'platega', 'lava', 'grace', 'panel_delete', 'decrement']
+    assert spy.order == ['grace', 'platega', 'lava', 'cashera', 'grace', 'panel_delete', 'decrement']
+
+
+@pytest.mark.asyncio
+async def test_multi_tariff_deletion_honours_disable_mode(monkeypatch):
+    """REMNAWAVE_USER_DELETE_MODE=disable: аккаунт подписки отключается, а не удаляется.
+
+    Режим читался только при полном удалении пользователя; удаление подписки
+    (и сброс триала) сносили аккаунт из панели вопреки настройке.
+    """
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: True)
+    monkeypatch.setattr(settings, 'REMNAWAVE_USER_DELETE_MODE', 'disable')
+    spy = _PanelSpy()
+    spy.install(monkeypatch)
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add(_user(remnawave_id=None))
+        target = _sub(1, status=SubscriptionStatus.EXPIRED.value, remnawave_id=PANEL_ID)
+        db.add(target)
+        await db.commit()
+        await deletion.delete_subscription_record(db, target, deleted_by='user')
+        remaining = await db.scalar(select(Subscription.id).where(Subscription.id == 1))
+    assert spy.disabled == [PANEL_ID]
+    assert spy.deleted == []
+    # ничего не удаляется — и помечать намеренное удаление нечего
+    assert spy.marked == []
+    assert remaining is None
+
+
+@pytest.fixture(autouse=True)
+def no_hotpay_consent_in_legacy_scenarios(monkeypatch):
+    """HOT Pay obligations are independent of these legacy scenarios; covered on PostgreSQL."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr('app.services.payhot_recurrent_guard.has_live_payhot', AsyncMock(return_value=False))
+    monkeypatch.setattr('app.services.payhot_recurrent_guard.has_conflicting_payhot', AsyncMock(return_value=False))
+    monkeypatch.setattr('app.services.payhot_recurrent_guard.stage_payhot_cancellation', AsyncMock())

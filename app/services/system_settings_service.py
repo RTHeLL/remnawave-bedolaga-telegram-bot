@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional, Union, get_args, get_origin
 
@@ -23,10 +24,27 @@ from app.database.crud.system_setting import (
 )
 from app.database.database import AsyncSessionLocal
 from app.database.models import SystemSetting
+from app.localization.loader import DEFAULT_LANGUAGE
+from app.localization.texts import get_texts
 from app.services.web_api_token_service import ensure_default_web_api_token
 
 
 logger = structlog.get_logger(__name__)
+
+
+def normalize_settings_language(language: str | None, fallback: str | None = None) -> str:
+    """Resolve supported BCP-47 language tags without accepting locale paths."""
+    for candidate in (language, fallback, DEFAULT_LANGUAGE, 'ru'):
+        if not isinstance(candidate, str):
+            continue
+        tag = candidate.strip().lower()
+        if not re.fullmatch(r'[a-z]{2}(?:[-_][a-z0-9]{2,8})*', tag):
+            continue
+        base = re.split('[-_]', tag)[0]
+        base = 'ua' if base == 'uk' else base
+        if base in {'ru', 'en', 'ua', 'zh', 'fa'}:
+            return base
+    return 'ru'
 
 
 def _title_from_key(key: str) -> str:
@@ -72,6 +90,10 @@ class BotConfigurationService:
     # Ключи, удалённые в ходе миграций. Строки в system_settings остаются, но
     # больше ни на что не влияют — молчать об этом нельзя.
     _RETIRED_SETTINGS: ClassVar[dict[str, str]] = {
+        'NOTIFICATION_RETRY_ATTEMPTS': 'Удалена неработавшая настройка; замены нет, поведение не изменилось',
+        'NOTIFICATION_CACHE_HOURS': 'Удалена неработавшая настройка; замены нет, поведение не изменилось',
+        'MONITORING_LOGS_RETENTION_DAYS': 'Удалена неработавшая настройка; замены нет, поведение не изменилось',
+        'REFERRAL_NOTIFICATION_RETRY_ATTEMPTS': 'Удалена неработавшая настройка; замены нет, поведение не изменилось',
         'TRAFFIC_EXCLUDED_USER_UUIDS': 'TRAFFIC_EXCLUDED_USER_IDS (значения — числовые id панели, не UUID)',
     }
 
@@ -129,8 +151,34 @@ class BotConfigurationService:
         return value
 
     CATEGORY_TITLES: dict[str, str] = {
+        'ABUSE': 'Проверка нарушений',
+        'APPLE': 'Покупки Apple',
+        'BAN': 'Система блокировок',
+        'BLACKLIST': 'Чёрный список',
+        'BOT': 'Работа бота',
+        'CABINET': 'Личный кабинет',
+        'CART': 'Корзина',
+        'CONTESTS': 'Конкурсы',
+        'DAILY': 'Суточные подписки',
+        'DISPOSABLE': 'Одноразовая почта',
+        'EMAIL': 'Электронная почта',
+        'MEDIA': 'Медиафайлы',
+        'MENU': 'Меню',
+        'NALOGO': 'Налоговые чеки',
+        'OAUTH': 'Внешняя авторизация',
+        'PRICE': 'Цены',
+        'PROXY': 'Прокси',
+        'S2S': 'Серверные уведомления',
+        'SERVER': 'Сервер',
+        'SERVICE': 'Сервис',
+        'SMTP': 'Отправка почты',
+        'SUBSCRIPTION': 'Управление подписками',
+        'TARIFF': 'Смена тарифа',
+        'TEST': 'Тестовые учётные записи',
+        'YANDEX': 'Конверсии Яндекса',
         'CORE': '🤖 Основные настройки',
         'SUPPORT': '💬 Поддержка и тикеты',
+        'REGISTRATION_ACCESS': '🔐 Регистрация и доступ',
         'LOCALIZATION': '🌍 Языки интерфейса',
         'CHANNEL': '📣 Обязательная подписка',
         'TIMEZONE': '🗂 Timezone',
@@ -146,7 +194,6 @@ class BotConfigurationService:
         'KASSA_AI': '💳 KassaAI',
         'RIOPAY': '💳 RioPay',
         'SEVERPAY': '💳 SeverPay',
-        'PAYPEAR': '💳 PayPear',
         'ROLLYPAY': '💳 RollyPay',
         'OVERPAY': '💳 Overpay',
         'AURAPAY': '💳 AuraPay',
@@ -154,6 +201,11 @@ class BotConfigurationService:
         'ETOPLATEZHI': '💳 Etoplatezhi',
         'JUPITER': '🪐 Jupiter',
         'CISPAY': '💳 CisPay',
+        'CASHERA': '💳 Cashera',
+        'PAYHOT': '💳 PayHot',
+        'ANORE': '💳 Anore',
+        'TABPAY': '💳 TabPay',
+        'PARITYPAY': '💳 ParityPay',
         'DONUT': '🍩 Donut',
         'LAVA': '🌋 Lava',
         'YOOKASSA': '🟣 YooKassa',
@@ -180,6 +232,7 @@ class BotConfigurationService:
         'CONNECT_BUTTON': '🚀 Кнопка подключения',
         'MINIAPP': '📱 Mini App',
         'HAPP': '🅷 Happ',
+        'INCY': '🅸 INCY',
         'SKIP': '⚡ Быстрый старт',
         'ADDITIONAL': '📱 Дополнительные приложения',
         'DATABASE': '💾 База данных',
@@ -200,11 +253,15 @@ class BotConfigurationService:
         'MODERATION': '🛡️ Модерация и фильтры',
         'BAN_NOTIFICATIONS': '🚫 Тексты уведомлений о блокировках',
         'INFO_PAGES': '📄 Инфо-страницы',
+        'GRACE_ACCESS': '🛟 Grace-доступ',
+        'BSCHEK': '📶 BSCHEKER (bschekbot)',
+        'DPICHECKER': '🧱 DPI//CHECKER',
     }
 
     CATEGORY_DESCRIPTIONS: dict[str, str] = {
         'CORE': 'Базовые параметры работы бота и обязательные ссылки.',
         'SUPPORT': 'Контакты поддержки, SLA и режимы обработки обращений.',
+        'REGISTRATION_ACCESS': 'Закрытая регистрация и допустимые способы приглашения новых пользователей.',
         'LOCALIZATION': 'Доступные языки, локализация интерфейса и выбор языка.',
         'CHANNEL': 'Настройки обязательной подписки на канал или группу.',
         'TIMEZONE': 'Часовой пояс панели и отображение времени.',
@@ -217,14 +274,18 @@ class BotConfigurationService:
         'FREEKASSA': 'Freekassa: ID магазина, API ключ, секретные слова и вебхуки.',
         'KASSA_AI': 'KassaAI: отдельная платёжка api.fk.life с СБП, картами и SberPay.',
         'RIOPAY': 'RioPay: платёжная система api.riopay.online с поддержкой карт и СБП.',
-        'PAYPEAR': 'PayPear: платёжная система api.paypear.ru с поддержкой карт, СБП, SberPay и T-Pay.',
         'ROLLYPAY': 'RollyPay: платёжный шлюз rollypay.io с СБП, картами и криптовалютой.',
         'OVERPAY': 'Overpay: платёжный шлюз pay.overpay.io с mTLS и поддержкой карт и СБП.',
         'AURAPAY': 'AuraPay: платёжный шлюз aurapay.tech с поддержкой карт и СБП.',
         'ANTILOPAY': 'Antilopay: lk.antilopay.com, оплата картой, СБП и SberPay.',
         'ETOPLATEZHI': 'Etoplatezhi: paymentpage.etoplatezhi.ru, оплата картой и через СБП.',
         'JUPITER': 'Jupiter (FPGate P2P v2.1): app.juppiter.tech, эквайринг СБП с HMAC-SHA256.',
-        'CISPAY': 'cisPay: api.cispay.app, H2H-оплата картой и СБП на хостинговой странице, вебхуки с HMAC-SHA256.',
+        'CISPAY': 'CisPay: карта, СБП и опциональная криптовалюта на странице провайдера; webhook HMAC-SHA256.',
+        'CASHERA': 'Cashera: api.cashera.cash, СБП, карты, крипта и CryptoBot; ключ pk_, секрет sk_, методы оплаты.',
+        'PAYHOT': 'PayHot: RUB, карты, СБП, SberPay, криптовалюта и кошельки. Подписанные webhook.',
+        'ANORE': 'Anore: рублёвые счета, СБП, карты, ЮMoney и криптовалюта. Webhook HMAC-SHA256.',
+        'TABPAY': 'TabPay: tabpay.org, СБП и карты с 3-D Secure; вебхуки подписаны HMAC-SHA256 (X-Signature-V2).',
+        'PARITYPAY': 'ParityPay: api.paritypay.net v2, СБП и карты; уведомления подписаны HMAC-SHA256 (X-SIGNATURE).',
         'DONUT': 'Donut P2P: gw.donut.business, P2P-оплата картой, СБП по телефону и QR.',
         'LAVA': 'Lava Business: gate.lava.ru, оплата картой и СБП с HMAC-SHA256 и подтверждением через webhook.',
         'PLATEGA': '{platega_name}: merchant ID, секрет, ссылки возврата и методы оплаты.',
@@ -253,6 +314,7 @@ class BotConfigurationService:
         'CONNECT_BUTTON': 'Поведение кнопки «Подключиться» и miniapp.',
         'MINIAPP': 'Mini App и кастомные ссылки.',
         'HAPP': 'Интеграция Happ и связанные ссылки.',
+        'INCY': 'Шифрованные deep links INCY (incy://crypt1/...).',
         'SKIP': 'Настройки быстрого старта и гайд по подключению.',
         'ADDITIONAL': 'Конфигурация deep links и кеша.',
         'DATABASE': 'Режим работы базы данных и пути до файлов.',
@@ -273,6 +335,19 @@ class BotConfigurationService:
         'MODERATION': 'Настройки фильтров отображаемых имен и защиты от фишинга.',
         'BAN_NOTIFICATIONS': 'Тексты уведомлений о блокировках, которые отправляются пользователям.',
         'INFO_PAGES': 'Видимость встроенных страниц (правила, политика, оферта, FAQ) в боте и веб-кабинете.',
+        'GRACE_ACCESS': (
+            'Временный ограниченный доступ для истёкших и лимитных подписок. '
+            'Здесь ключи лежат по отдельности; связанный экран с проверкой конфигурации и состоянием '
+            'сессий — в админке кабинета, раздел «Grace-доступ».'
+        ),
+        'BSCHEK': (
+            'Проверка хостов и конфигов глазами мобильных операторов РФ через bschekbot API: '
+            'ключ, эталонная подписка панели, потолок цены одной задачи.'
+        ),
+        'DPICHECKER': (
+            'Проверки VPN-ключей, адресов и MTProto из сетей России, Китая, Ирана и Туркменистана '
+            'через API DPI//CHECKER: включение и ключ API. Раздел — в админке кабинета.'
+        ),
     }
 
     @staticmethod
@@ -291,6 +366,8 @@ class BotConfigurationService:
         'LOCALES_PATH': 'LOCALIZATION',
         'CHANNEL_IS_REQUIRED_SUB': 'CHANNEL',
         'BOT_USERNAME': 'CORE',
+        'INVITE_ONLY_ENABLED': 'REGISTRATION_ACCESS',
+        'INVITE_ONLY_ALLOW_GIFT_LINKS': 'REGISTRATION_ACCESS',
         'DEFAULT_LANGUAGE': 'LOCALIZATION',
         'AVAILABLE_LANGUAGES': 'LOCALIZATION',
         'REMNAWAVE_WEBHOOK_NOTIFY_NODE_CONNECTION_STATUS': 'ADMIN_NOTIFICATIONS',
@@ -326,6 +403,7 @@ class BotConfigurationService:
         'MAX_ACTIVE_SUBSCRIPTIONS': 'SUBSCRIPTIONS_CORE',
         'BASE_PROMO_GROUP_PERIOD_DISCOUNTS_ENABLED': 'SUBSCRIPTIONS_CORE',
         'BASE_PROMO_GROUP_PERIOD_DISCOUNTS': 'SUBSCRIPTIONS_CORE',
+        'PROMO_GROUP_AUTO_ASSIGN_NOTIFY_USER': 'SUBSCRIPTIONS_CORE',
         'DEFAULT_AUTOPAY_ENABLED': 'AUTOPAY',
         'DEFAULT_AUTOPAY_DAYS_BEFORE': 'AUTOPAY',
         'MIN_BALANCE_FOR_AUTOPAY_KOPEKS': 'AUTOPAY',
@@ -380,9 +458,6 @@ class BotConfigurationService:
         'RESET_DEVICES_ON_RENEWAL': 'SUBSCRIPTIONS_CORE',
         'LOW_BALANCE_ALERT_EXPIRY_DAYS': 'NOTIFICATIONS',
         'ENABLE_NOTIFICATIONS': 'NOTIFICATIONS',
-        'NOTIFICATION_RETRY_ATTEMPTS': 'NOTIFICATIONS',
-        'NOTIFICATION_CACHE_HOURS': 'NOTIFICATIONS',
-        'MONITORING_LOGS_RETENTION_DAYS': 'MONITORING',
         'MONITORING_INTERVAL': 'MONITORING',
         'TRAFFIC_MONITORING_ENABLED': 'MONITORING',
         'TRAFFIC_MONITORING_INTERVAL_HOURS': 'MONITORING',
@@ -408,10 +483,14 @@ class BotConfigurationService:
         'MAIN_MENU_RICH_EFFECT_ID': 'INTERFACE',
         'MAIN_MENU_RICH_LOGO_URL': 'INTERFACE',
         'MAIN_MENU_RICH_SUBSCRIPTIONS_COLLAPSIBLE': 'INTERFACE',
+        'MAIN_MENU_RICH_INLINE_BUTTONS': 'INTERFACE',
+        'MAIN_MENU_LIVE_ENABLED': 'INTERFACE',
+        'USER_NOTIFICATIONS_RICH_ENABLED': 'INTERFACE',
         'USER_ACTION_LOG_ENABLED': 'MONITORING',
         'USER_ACTION_LOG_RETENTION_DAYS': 'MONITORING',
         'CABINET_BUTTON_STYLE': 'INTERFACE',
         'CONNECT_BUTTON_MODE': 'CONNECT_BUTTON',
+        'SUBSCRIPTION_MIRROR_LINKS': 'CONNECT_BUTTON',
         'MINIAPP_CUSTOM_URL': 'CONNECT_BUTTON',
         'ENABLE_DEEP_LINKS': 'ADDITIONAL',
         'APP_CONFIG_CACHE_TTL': 'ADDITIONAL',
@@ -430,6 +509,7 @@ class BotConfigurationService:
         'REMNAWAVE_USER_USERNAME_TEMPLATE': 'REMNAWAVE',
         'REMNAWAVE_AUTO_SYNC_ENABLED': 'REMNAWAVE',
         'REMNAWAVE_AUTO_SYNC_TIMES': 'REMNAWAVE',
+        'REMNAWAVE_API_REQUESTS_PER_MINUTE': 'REMNAWAVE',
         'CABINET_REMNA_SUB_CONFIG': 'MINIAPP',
         # Date format applied to email-template variables
         # (expires_at, new_expires_at). Lives in the TIMEZONE
@@ -456,6 +536,7 @@ class BotConfigurationService:
         'PRICE_TRAFFIC': 'TRAFFIC_PACKAGES',
         'TRAFFIC_': 'TRAFFIC',
         'REFERRAL_': 'REFERRAL',
+        'USER_REMINDERS_': 'NOTIFICATIONS',
         'AUTOPAY_': 'AUTOPAY',
         'TELEGRAM_OIDC_': 'TELEGRAM_OIDC',
         'TELEGRAM_WIDGET_': 'TELEGRAM_WIDGET',
@@ -469,7 +550,6 @@ class BotConfigurationService:
         'KASSA_AI_': 'KASSA_AI',
         'RIOPAY_': 'RIOPAY',
         'SEVERPAY_': 'SEVERPAY',
-        'PAYPEAR_': 'PAYPEAR',
         'ROLLYPAY_': 'ROLLYPAY',
         'OVERPAY_': 'OVERPAY',
         'AURAPAY_': 'AURAPAY',
@@ -477,6 +557,11 @@ class BotConfigurationService:
         'ETOPLATEZHI_': 'ETOPLATEZHI',
         'JUPITER_': 'JUPITER',
         'CISPAY_': 'CISPAY',
+        'CASHERA_': 'CASHERA',
+        'PAYHOT_': 'PAYHOT',
+        'ANORE_': 'ANORE',
+        'TABPAY_': 'TABPAY',
+        'PARITYPAY_': 'PARITYPAY',
         'DONUT_': 'DONUT',
         'LAVA_': 'LAVA',
         'PLATEGA_': 'PLATEGA',
@@ -488,6 +573,7 @@ class BotConfigurationService:
         'SIMPLE_SUBSCRIPTION_': 'SIMPLE_SUBSCRIPTION',
         'CONNECT_BUTTON_HAPP': 'HAPP',
         'HAPP_': 'HAPP',
+        'INCY_': 'INCY',
         'SKIP_': 'SKIP',
         'MINIAPP_': 'MINIAPP',
         'MONITORING_': 'MONITORING',
@@ -503,9 +589,34 @@ class BotConfigurationService:
         'DEBUG': 'DEBUG',
         'DISPLAY_NAME_': 'MODERATION',
         'BAN_MSG_': 'BAN_NOTIFICATIONS',
+        'GRACE_ACCESS_': 'GRACE_ACCESS',
+        'BSCHEK_': 'BSCHEK',
+        'DPICHECKER_': 'DPICHECKER',
     }
 
     CHOICES: dict[str, list[ChoiceOption]] = {
+        'GRACE_ACCESS_MODE': [
+            ChoiceOption('false', '⛔️ Выключен', 'Grace-сессии не выдаются и не завершаются'),
+            ChoiceOption('observe', '👀 Наблюдение', 'Кандидаты только логируются, панель не меняется'),
+            ChoiceOption('true', '🛟 Включён', 'Выдаёт и завершает grace-доступ'),
+            ChoiceOption('drain', '🚰 Слив', 'Новых сессий нет, открытые доводятся до конца'),
+        ],
+        'REFERRAL_REWARD_SCHEME': [
+            ChoiceOption('legacy', '💰 Классическая', 'Проценты и фиксированные бонусы из настроек REFERRAL_*'),
+            ChoiceOption('levels', '🪜 Многоуровневая', 'Уровни с деньгами и/или днями подписки'),
+        ],
+        'REFERRAL_ALLOW_DAYS_TARGET_CHOICE': [
+            ChoiceOption('true', '✅ Разрешено', 'Пользователь сам выбирает подписку для дней награды'),
+            ChoiceOption('false', '⛔️ Запрещено', 'Подписку подбирает бот — платную с самым поздним сроком'),
+        ],
+        'REFERRAL_ALLOW_REWARD_KIND_CHOICE': [
+            ChoiceOption('true', '✅ Разрешено', 'Пользователь выбирает: деньги или дни, когда правило даёт оба'),
+            ChoiceOption('false', '⛔️ Запрещено', 'Выдаётся всё, что настроено правилом'),
+        ],
+        'REFERRAL_LEVELS_MODE': [
+            ChoiceOption('chain', '🔗 Цепочка', 'Уровень = глубина: платят и пригласившему, и тем, кто выше'),
+            ChoiceOption('tiers', '🏅 Ранги', 'Уровень = ранг за число рефералов: платят только прямому пригласившему'),
+        ],
         'DATABASE_MODE': [
             ChoiceOption('auto', '🤖 Авто'),
             ChoiceOption('postgresql', '🐘 PostgreSQL'),
@@ -650,6 +761,201 @@ class BotConfigurationService:
     }
 
     SETTING_HINTS: dict[str, dict[str, str]] = {
+        'SUBSCRIPTION_MIRROR_LINKS': {
+            'description': 'Запасные адреса той же подписки в боте и кабинете.',
+            'format': 'Название|https://домен; несколько адресов через ; или новую строку. До 100 адресов, название до 64 символов.',
+            'warning': 'Только ваши HTTPS-домены с теми же путями подписок. Без пути, параметров и пароля. Чужой домен получит ссылку подписки. Пустое значение отключает выбор.',
+            'dependencies': 'Работает в guide, link и miniapp_subscription. При скрытой ссылке, Happ CryptoLink и miniapp_custom выбор недоступен.',
+            'example': 'Backup|https://mirror.example',
+        },
+        'PAYHOT_RECURRENT_ENABLED': {
+            'description': 'Автоплатежи HOT Pay картой и СБП для авторизованных пользователей бота и кабинета.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'false',
+            'warning': 'Первое подтверждение оплачивает период сейчас. Следующее списание — по окончании '
+            'оплаченного срока. Отключение настройки закрывает новые подключения, но не отменяет '
+            'действующие автоплатежи: отменяйте их в карточке подписки.',
+            'dependencies': 'PAYHOT_ENABLED, PAYHOT_API_KEY, PAYHOT_WEBHOOK_SECRET, PAYHOT_PAYMENT_METHODS',
+        },
+        'CISPAY_RECURRENT_ENABLED': {
+            'description': 'Автопродление тарифов через СБП CisPay в боте и кабинете.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'false',
+            'warning': 'Первое подтверждение оплачивает период. CisPay должен разрешить подписки магазину. '
+            'Поддерживаются периоды от 7 до 360 дней. Выключение скрывает новое подключение, '
+            'но не отменяет действующие автоплатежи: отключайте их в карточке подписки.',
+            'dependencies': 'CISPAY_ENABLED, CISPAY_SBP_ENABLED, CISPAY_SHOP_ID, CISPAY_API_KEY',
+        },
+        'SUPPORT_ADMIN_TICKET_NOTIFICATIONS_ENABLED': {
+            'description': 'Сообщать администраторам в Telegram о новых тикетах и ответах пользователей.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Действует вместе с общими оповещениями администраторам: выключены они — не будет и этих.',
+            'dependencies': 'ADMIN_NOTIFICATIONS_ENABLED, ADMIN_NOTIFICATIONS_TICKET_TOPIC_ID',
+        },
+        'SUPPORT_USER_TICKET_NOTIFICATIONS_ENABLED': {
+            'description': 'Сообщать пользователю в Telegram об ответе поддержки на его тикет.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Общий выключатель уведомлений пользователям (ENABLE_NOTIFICATIONS) главнее.',
+            'dependencies': 'ENABLE_NOTIFICATIONS',
+        },
+        'SUPPORT_CABINET_USER_NOTIFICATIONS_ENABLED': {
+            'description': 'Показывать пользователю в кабинете уведомление об ответе на тикет.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Касается только кабинета; уведомления в Telegram — отдельный переключатель.',
+            'dependencies': 'SUPPORT_USER_TICKET_NOTIFICATIONS_ENABLED',
+        },
+        'SUPPORT_CABINET_ADMIN_NOTIFICATIONS_ENABLED': {
+            'description': 'Показывать администраторам в кабинете уведомления о новых тикетах.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Касается только кабинета; оповещения в Telegram — отдельный переключатель.',
+            'dependencies': 'SUPPORT_ADMIN_TICKET_NOTIFICATIONS_ENABLED',
+        },
+        'SUPPORT_MODERATOR_IDS': {
+            'description': 'Модераторы поддержки: пользователи, которым доступны тикеты без прав администратора.',
+            'format': 'Telegram ID через запятую, например 123456789,987654321.',
+            'example': '',
+            'warning': 'Пусто — модераторов нет. Меняется и из меню поддержки в админке бота.',
+            'dependencies': 'SUPPORT_SYSTEM_MODE',
+        },
+        'NOTIFICATION_TRIAL_CHANNEL_UNSUBSCRIBED_ENABLED': {
+            'description': 'Писать пользователю, когда он отписался от обязательного канала и доступ приостановлен.',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Выключено — пользователь узнаёт о приостановке только из бота.',
+            'dependencies': 'CHANNEL_IS_REQUIRED_FOR_TRIAL, CHANNEL_REQUIRED_FOR_ALL',
+        },
+        'NOTIFICATION_EXPIRED_1D_ENABLED': {
+            'description': 'Напоминание через день после истечения подписки (без скидки).',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Действует сразу, без перезапуска. Общий выключатель ENABLE_NOTIFICATIONS главнее.',
+            'dependencies': 'ENABLE_NOTIFICATIONS',
+        },
+        'NOTIFICATION_EXPIRED_WAVE2_ENABLED': {
+            'description': 'Предложение со скидкой через 2–3 дня после истечения подписки (expired_discount_wave2).',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Выключено — предложения этой волны не создаются и не отправляются. Действует сразу.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE2_DISCOUNT_PERCENT, NOTIFICATION_EXPIRED_WAVE2_VALID_HOURS',
+        },
+        'NOTIFICATION_EXPIRED_WAVE2_DISCOUNT_PERCENT': {
+            'description': 'Размер скидки в предложении через 2–3 дня после истечения.',
+            'format': 'Целое число от 0 до 100 (процентов).',
+            'example': '10',
+            'warning': 'Скидка суммируется с промогруппой пользователя.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE2_ENABLED',
+        },
+        'NOTIFICATION_EXPIRED_WAVE2_VALID_HOURS': {
+            'description': 'Сколько часов действует скидка из предложения через 2–3 дня.',
+            'format': 'Целое число от 1 до 168 (часов).',
+            'example': '24',
+            'warning': 'Считается с момента отправки предложения.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE2_ENABLED',
+        },
+        'NOTIFICATION_EXPIRED_WAVE3_ENABLED': {
+            'description': 'Позднее предложение со скидкой через N дней после истечения (expired_discount_wave3).',
+            'format': 'Булево значение (да/нет).',
+            'example': 'true',
+            'warning': 'Выключено — предложения этой волны не создаются и не отправляются. Действует сразу.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE3_TRIGGER_DAYS, NOTIFICATION_EXPIRED_WAVE3_DISCOUNT_PERCENT',
+        },
+        'NOTIFICATION_EXPIRED_WAVE3_DISCOUNT_PERCENT': {
+            'description': 'Размер скидки в позднем предложении.',
+            'format': 'Целое число от 0 до 100 (процентов).',
+            'example': '20',
+            'warning': 'Скидка суммируется с промогруппой пользователя.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE3_ENABLED',
+        },
+        'NOTIFICATION_EXPIRED_WAVE3_VALID_HOURS': {
+            'description': 'Сколько часов действует скидка из позднего предложения.',
+            'format': 'Целое число от 1 до 168 (часов).',
+            'example': '24',
+            'warning': 'Считается с момента отправки предложения.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE3_ENABLED',
+        },
+        'NOTIFICATION_EXPIRED_WAVE3_TRIGGER_DAYS': {
+            'description': 'Через сколько дней после истечения подписки отправлять позднее предложение.',
+            'format': 'Целое число от 2 до 60 (дней).',
+            'example': '5',
+            'warning': 'Подписки старше 30 дней после истечения не рассматриваются.',
+            'dependencies': 'NOTIFICATION_EXPIRED_WAVE3_ENABLED',
+        },
+        'GRACE_ACCESS_MODE': {
+            'description': (
+                'Режим grace-доступа: временного ограниченного VPN-доступа для истёкшей или упёршейся '
+                'в лимит подписки, чтобы человек успел продлить её.'
+            ),
+            'format': 'false — выключен, observe — только журнал, true — включён, drain — доводит открытые сессии.',
+            'example': 'false',
+            'warning': (
+                'Режим читается один раз при старте бота — сохранённое значение начнёт действовать только '
+                'после перезапуска. С true и незаполненными сквадами бот запустится с выключенным grace.'
+            ),
+            'dependencies': 'GRACE_ACCESS_EXPIRED_SQUAD_UUID, GRACE_ACCESS_LIMITED_SQUAD_UUID, GRACE_ACCESS_TRAFFIC_GB',
+        },
+        'GRACE_ACCESS_EXPIRED_SQUAD_UUID': {
+            'description': 'Сквад, в который переводится пользователь с истёкшей подпиской на время grace-доступа.',
+            'format': 'UUID сквада из панели RemnaWave.',
+            'example': '3fa85f64-5717-4562-b3fc-2c963f66afa6',
+            'warning': 'Обязателен при режиме true. Пустое или некорректное значение отключает grace при старте.',
+        },
+        'GRACE_ACCESS_LIMITED_SQUAD_UUID': {
+            'description': 'Сквад для подписки, упёршейся в лимит трафика, на время grace-доступа.',
+            'format': 'UUID сквада из панели RemnaWave.',
+            'example': '3fa85f64-5717-4562-b3fc-2c963f66afa6',
+            'warning': 'Обязателен при режиме true. Пустое или некорректное значение отключает grace при старте.',
+        },
+        'GRACE_ACCESS_EXTERNAL_SQUAD_UUID': {
+            'description': 'Что делать с внешним сквадом пользователя на время grace-доступа.',
+            'format': 'Пусто — отцепить, keep — оставить как есть, либо UUID аварийного сквада.',
+            'example': 'keep',
+            'warning': 'Исходное состояние сохраняется в снимке сессии и возвращается при завершении grace.',
+        },
+        'GRACE_ACCESS_TRAFFIC_GB': {
+            'description': 'Лимит трафика, который выдаётся на время grace-доступа.',
+            'format': 'Целое число гигабайт.',
+            'example': '1',
+            'warning': 'При режиме true должно быть не меньше 1, иначе grace выключится при старте.',
+        },
+        'GRACE_ACCESS_RESET_TRAFFIC_ON_START': {
+            'description': (
+                'Обнулять счётчик трафика при выдаче grace, чтобы панель и приложение показывали '
+                '«0 из N ГБ», а не почти исчерпанный лимит «расход + квота».'
+            ),
+            'format': 'Булево значение.',
+            'example': 'false',
+            'warning': (
+                'Действует только на истёкшие подписки с безлимитным трафиком — там счётчик чисто '
+                'информационный. Расход до grace при этом теряется. Упёршиеся в лимит не обнуляются никогда.'
+            ),
+            'dependencies': 'GRACE_ACCESS_TRAFFIC_GB',
+        },
+        'GRACE_ACCESS_DURATION_HOURS': {
+            'description': 'Сколько действует grace-доступ, если подписку так и не продлили.',
+            'format': 'Целое число часов.',
+            'example': '72',
+            'warning': 'По истечении срока панельное состояние возвращается к исходному из снимка сессии.',
+        },
+        'GRACE_ACCESS_NOTIFY_ADMINS': {
+            'description': 'Сообщать админам в чат уведомлений о каждой выдаче и завершении grace-доступа: кому, почему, до какого срока и чем закончилось.',
+            'format': 'Булево значение.',
+            'example': 'true',
+            'dependencies': 'ADMIN_NOTIFICATIONS_ENABLED, ADMIN_NOTIFICATIONS_RENEWALS_ENABLED',
+        },
+        'GRACE_ACCESS_ALLOWED_SERVICES': {
+            'description': 'Что остаётся доступным во время grace — так, как это увидит человек в сообщении бота и в письме: «Telegram», «Telegram и личный кабинет», «сайт проекта». Сам доступ определяют ноды сквада grace, бот только сообщает.',
+            'format': 'Короткая фраза.',
+            'example': 'Telegram и личный кабинет',
+        },
+        'GRACE_ACCESS_NOTIFY_USER': {
+            'description': 'Сообщать человеку в бота, что подписка закончилась, но на время grace оставлен доступ к тому, что названо в GRACE_ACCESS_ALLOWED_SERVICES, и когда этот доступ закрылся.',
+            'format': 'Булево значение.',
+            'example': 'true',
+        },
         'SALES_MODE': {
             'description': (
                 'Режим продажи подписок. '
@@ -735,7 +1041,7 @@ class BotConfigurationService:
         'MAIN_MENU_RICH_LOGO_URL': {
             'description': (
                 'Публичный HTTPS-URL картинки-логотипа в шапке rich-меню. '
-                'Пусто — авто-режим: при заданном WEBHOOK_URL и существующем LOGO_FILE '
+                'Пусто — авто-режим (адрес меняется вместе с файлом, ?v= дописывать не нужно): при заданном WEBHOOK_URL и существующем LOGO_FILE '
                 'логотип отдаётся эндпоинтом /cabinet/branding/bot-logo.'
             ),
             'format': 'HTTPS-URL картинки (png/jpg/webp) или пустая строка.',
@@ -769,6 +1075,49 @@ class BotConfigurationService:
             'example': 'true',
             'warning': 'Действует только при MAIN_MENU_RICH_ENABLED и включённом мультитарифе.',
             'dependencies': 'MAIN_MENU_RICH_ENABLED, MULTI_TARIFF_ENABLED',
+        },
+        'MAIN_MENU_RICH_INLINE_BUTTONS': {
+            'description': (
+                'Показывать кнопки ВНУТРИ полотна rich-сообщения (Bot API 10.3), а не отдельной '
+                'клавиатурой под ним. Действует и в главном меню, и в rich-уведомлениях админ-чата. '
+                'Клавиатура не дублируется: кнопки либо внутри, либо под сообщением.'
+            ),
+            'format': 'Булево значение.',
+            'example': 'false',
+            'warning': (
+                'Требует Bot API 10.3 на сервере. Если хотя бы одну кнопку сообщения нельзя '
+                'перенести (оплата, игра, а в групповом админ-чате — Mini App), клавиатура этого '
+                'сообщения целиком остаётся под ним: половина кнопок внутри — это потерянные кнопки.'
+            ),
+            'dependencies': 'MAIN_MENU_RICH_ENABLED, ADMIN_NOTIFICATIONS_RICH_ENABLED',
+        },
+        'MAIN_MENU_LIVE_ENABLED': {
+            'description': (
+                'Живое главное меню: бот сам перерисовывает последнее rich-меню пользователя '
+                'при смене трафика, статуса, лимита устройств или баланса.'
+            ),
+            'format': 'Булево значение.',
+            'example': 'false',
+            'warning': (
+                'Раз в 15 минут; при нагрузке на бот, 429 панели или лимите Telegram реже, до 360 минут. '
+                'Нужны Redis и rich-меню. Переключается без рестарта.'
+            ),
+            'dependencies': 'MAIN_MENU_RICH_ENABLED',
+        },
+        'USER_NOTIFICATIONS_RICH_ENABLED': {
+            'description': (
+                'Отправлять пользовательские уведомления (истечение подписки, автоплатёж, баланс, '
+                'рефералы, выплаты) rich-сообщением, как главное меню, а не обычным текстом. '
+                'Кнопки переезжают внутрь полотна, если включено MAIN_MENU_RICH_INLINE_BUTTONS.'
+            ),
+            'format': 'Булево значение.',
+            'example': 'true',
+            'warning': (
+                'Действует только при MAIN_MENU_RICH_ENABLED. Уведомления со сложной разметкой '
+                '(цитаты, списки, блоки кода) и уведомления мониторинга с логотипом уходят '
+                'классическим сообщением: rich-разметка их не воспроизводит дословно.'
+            ),
+            'dependencies': 'MAIN_MENU_RICH_ENABLED, MAIN_MENU_RICH_INLINE_BUTTONS',
         },
         'USER_ACTION_LOG_ENABLED': {
             'description': (
@@ -863,13 +1212,29 @@ class BotConfigurationService:
             'example': '30:10,60:20,90:30,180:50,360:65',
             'warning': 'Некорректные записи будут проигнорированы. Процент ограничен 0-100.',
         },
-        'AUTO_PURCHASE_AFTER_TOPUP_ENABLED': {
+        'PROMO_GROUP_AUTO_ASSIGN_NOTIFY_USER': {
             'description': (
-                'При достаточном балансе автоматически оформляет сохранённую подписку сразу после пополнения.'
+                'Сообщать человеку, что ему автоматически назначена промогруппа за траты, и какие скидки '
+                'теперь действуют: в Telegram, а если его нет — на подтверждённую почту.'
             ),
             'format': 'Булево значение.',
             'example': 'true',
-            'warning': ('Используйте с осторожностью: средства будут списаны мгновенно, если корзина найдена.'),
+            'warning': (
+                'Массовый пересчёт порогов уведомлений не рассылает. Письмо отдельно выключается в '
+                'редакторе email-шаблонов (тип «Назначена промогруппа»).'
+            ),
+        },
+        'AUTO_PURCHASE_AFTER_TOPUP_ENABLED': {
+            'description': (
+                'При достаточном балансе автоматически оформляет сохранённую подписку '
+                'или возобновляет приостановленный из-за нехватки средств суточный тариф сразу после пополнения.'
+            ),
+            'format': 'Булево значение.',
+            'example': 'true',
+            'warning': (
+                'Используйте с осторожностью: средства будут списаны мгновенно, если найдена корзина '
+                'или суточная подписка для возобновления. Подписки на паузе пользователя не возобновляются.'
+            ),
         },
         'SUPPORT_TICKET_SLA_MINUTES': {
             'description': 'Лимит времени для ответа модераторов на тикет в минутах.',
@@ -877,6 +1242,73 @@ class BotConfigurationService:
             'example': '5',
             'warning': 'Слишком низкое значение может вызвать частые напоминания, слишком высокое — ухудшить SLA.',
             'dependencies': 'SUPPORT_TICKET_SLA_ENABLED, SUPPORT_TICKET_SLA_REMINDER_COOLDOWN_MINUTES',
+        },
+        'REFERRAL_WITHDRAWAL_REMINDER_ENABLED': {
+            'description': (
+                'Повторно напоминать админам о заявках на вывод, которые ждут решения (аналог SLA тикетов).'
+            ),
+            'format': 'Булево значение.',
+            'example': 'true',
+            'warning': 'Напоминания уходят в топик заявок на вывод, а без него — в категорию «партнёрки».',
+            'dependencies': 'REFERRAL_WITHDRAWAL_REMINDER_MINUTES, REFERRAL_WITHDRAWAL_REMINDER_COOLDOWN_MINUTES',
+        },
+        'REFERRAL_WITHDRAWAL_REMINDER_MINUTES': {
+            'description': 'Сколько минут заявка на вывод может ждать решения до первого напоминания.',
+            'format': 'Целое число от 1 до 10080.',
+            'example': '120',
+            'warning': 'Слишком низкое значение — частые напоминания по каждой заявке.',
+            'dependencies': 'REFERRAL_WITHDRAWAL_REMINDER_ENABLED, REFERRAL_WITHDRAWAL_REMINDER_COOLDOWN_MINUTES',
+        },
+        'REFERRAL_WITHDRAWAL_REMINDER_COOLDOWN_MINUTES': {
+            'description': 'Минимальный интервал между повторными напоминаниями по одной заявке на вывод.',
+            'format': 'Целое число от 1 до 10080 (минуты).',
+            'example': '180',
+            'warning': 'Фактический шаг округляется вверх до интервала проверки заявок.',
+            'dependencies': (
+                'REFERRAL_WITHDRAWAL_REMINDER_ENABLED, REFERRAL_WITHDRAWAL_REMINDER_CHECK_INTERVAL_SECONDS'
+            ),
+        },
+        'REFERRAL_WITHDRAWAL_REMINDER_CHECK_INTERVAL_SECONDS': {
+            'description': 'Как часто бот проверяет заявки на вывод без решения.',
+            'format': 'Целое число от 30 до 3600 (секунды).',
+            'example': '300',
+            'warning': 'Применяется на следующем круге проверки, перезапуск не нужен.',
+            'dependencies': 'REFERRAL_WITHDRAWAL_REMINDER_ENABLED',
+        },
+        'USER_REMINDERS_CHECK_INTERVAL_MINUTES': {
+            'description': 'Как часто бот отправляет пользователям напоминания в Telegram.',
+            'format': 'Целое число от 1 до 1440 (минуты).',
+            'example': '15',
+            'warning': 'Применяется на следующем проходе, перезапуск не нужен.',
+            'dependencies': 'USER_REMINDERS_MAX_PER_PASS',
+        },
+        'USER_REMINDERS_QUIET_HOURS_START': {
+            'description': 'С какого часа (по TIMEZONE) бот перестаёт отправлять напоминания.',
+            'format': 'Целое число от 0 до 23.',
+            'example': '21',
+            'warning': 'Одинаковые начало и конец — тихих часов нет.',
+            'dependencies': 'USER_REMINDERS_QUIET_HOURS_END',
+        },
+        'USER_REMINDERS_QUIET_HOURS_END': {
+            'description': 'До какого часа (по TIMEZONE) бот не отправляет напоминания.',
+            'format': 'Целое число от 0 до 23.',
+            'example': '10',
+            'warning': 'Одинаковые начало и конец — тихих часов нет.',
+            'dependencies': 'USER_REMINDERS_QUIET_HOURS_START',
+        },
+        'USER_REMINDERS_DAILY_LIMIT_ENABLED': {
+            'description': 'Не больше одного напоминания в сутки на человека по всем напоминаниям вместе.',
+            'format': 'Булево значение.',
+            'example': 'true',
+            'warning': 'Выключение позволит нескольким напоминаниям прийти в один день.',
+            'dependencies': 'USER_REMINDERS_CHECK_INTERVAL_MINUTES',
+        },
+        'USER_REMINDERS_MAX_PER_PASS': {
+            'description': 'Сколько сообщений бот отправляет за один проход; остальное — следующим.',
+            'format': 'Целое число от 1 до 10000.',
+            'example': '500',
+            'warning': 'Большое значение растягивает проход: темп 25 сообщений в секунду.',
+            'dependencies': 'USER_REMINDERS_CHECK_INTERVAL_MINUTES',
         },
         'MAINTENANCE_MODE': {
             'description': 'Переводит бота в режим технического обслуживания и скрывает действия для пользователей.',
@@ -925,13 +1357,27 @@ class BotConfigurationService:
             'dependencies': 'REMNAWAVE_AUTO_SYNC_TIMES',
         },
         'REMNAWAVE_AUTO_SYNC_TIMES': {
-            'description': ('Список времени в формате HH:MM, когда запускается автосинхронизация в течение суток.'),
+            'description': (
+                'Список времени в формате HH:MM в часовом поясе бота (TIMEZONE), '
+                'когда запускается автосинхронизация в течение суток.'
+            ),
             'format': 'Перечислите время через запятую или с новой строки (например, 03:00, 15:00).',
             'example': '03:00, 15:00',
             'warning': (
                 'Минимальный интервал между запусками не ограничен, но слишком частые синхронизации нагружают панель.'
             ),
             'dependencies': 'REMNAWAVE_AUTO_SYNC_ENABLED',
+        },
+        'REMNAWAVE_API_REQUESTS_PER_MINUTE': {
+            'description': (
+                'Потолок запросов бота к панели RemnaWave в минуту. Нужен, если перед панелью '
+                'стоит прокси с лимитом частоты (например, rate_limit в Caddy) и адрес бота из него '
+                'не исключён: тогда массовая синхронизация упирается в лимит и ловит ошибки 429.'
+            ),
+            'format': 'Целое число. 0 — без ограничения.',
+            'example': '90 при лимите прокси 100 запросов в минуту.',
+            'warning': 'С потолком синхронизация тысяч подписок идёт часами; лучше исключить адрес бота в прокси.',
+            'dependencies': 'REMNAWAVE_API_URL',
         },
         'REMNAWAVE_USER_DESCRIPTION_TEMPLATE': {
             'description': (
@@ -1063,10 +1509,10 @@ class BotConfigurationService:
             'dependencies': 'TRAFFIC_DAILY_CHECK_TIME, TRAFFIC_DAILY_THRESHOLD_GB',
         },
         'TRAFFIC_DAILY_CHECK_TIME': {
-            'description': 'Время суточной проверки трафика в формате HH:MM (UTC).',
+            'description': 'Время суточной проверки трафика в формате HH:MM в часовом поясе бота (TIMEZONE).',
             'format': 'Строка времени HH:MM.',
             'example': '00:00',
-            'warning': 'Время указывается в UTC.',
+            'warning': 'Время указывается в часовом поясе бота (TIMEZONE), а не в UTC.',
             'dependencies': 'TRAFFIC_DAILY_CHECK_ENABLED',
         },
         'TRAFFIC_DAILY_THRESHOLD_GB': {
@@ -1178,7 +1624,10 @@ class BotConfigurationService:
             ),
             'format': 'Булево значение: выберите "Включить" или "Выключить".',
             'example': 'Выключено по умолчанию.',
-            'warning': 'При включении трафик будет обнуляться при каждом продлении подписки.',
+            'warning': (
+                'При включении трафик будет обнуляться при каждом продлении подписки, '
+                'включая суточное списание — то есть раз в сутки.'
+            ),
         },
         'TELEGRAM_WIDGET_SIZE': {
             'description': 'Размер кнопки виджета Telegram на странице авторизации.',
@@ -1223,8 +1672,21 @@ class BotConfigurationService:
     }
 
     @classmethod
-    def get_category_description(cls, category_key: str) -> str:
+    def _metadata_text(cls, key: str, default: str, language: str | None) -> str:
+        if language is None or not default:
+            return default
+        return get_texts(normalize_settings_language(language)).t(key, default)
+
+    @classmethod
+    def get_category_label(cls, category_key: str, language: str | None = None) -> str:
+        label = cls.CATEGORY_TITLES.get(category_key, category_key.capitalize())
+        label = cls._metadata_text(f'SETTINGS_CATEGORY_{category_key}_LABEL', label, language)
+        return cls._format_dynamic_copy(category_key, label)
+
+    @classmethod
+    def get_category_description(cls, category_key: str, language: str | None = None) -> str:
         description = cls.CATEGORY_DESCRIPTIONS.get(category_key, '')
+        description = cls._metadata_text(f'SETTINGS_CATEGORY_{category_key}_DESCRIPTION', description, language)
         return cls._format_dynamic_copy(category_key, description)
 
     @classmethod
@@ -1245,7 +1707,7 @@ class BotConfigurationService:
         return cls._is_env_override(key)
 
     @classmethod
-    def _format_numeric_with_unit(cls, key: str, value: float) -> str | None:
+    def _format_numeric_with_unit(cls, key: str, value: float, language: str | None = None) -> str | None:
         if isinstance(value, bool):
             return None
         upper_key = key.upper()
@@ -1258,18 +1720,16 @@ class BotConfigurationService:
                 return f'{value}'
         if upper_key.endswith('_PERCENT') or 'PERCENT' in upper_key:
             return f'{value}%'
-        if upper_key.endswith('_HOURS'):
-            return f'{value} ч'
-        if upper_key.endswith('_MINUTES'):
-            return f'{value} мин'
-        if upper_key.endswith('_SECONDS'):
-            return f'{value} сек'
-        if upper_key.endswith('_DAYS'):
-            return f'{value} дн'
-        if upper_key.endswith('_GB'):
-            return f'{value} ГБ'
-        if upper_key.endswith('_MB'):
-            return f'{value} МБ'
+        for unit, label in (
+            ('HOURS', 'ч'),
+            ('MINUTES', 'мин'),
+            ('SECONDS', 'сек'),
+            ('DAYS', 'дн'),
+            ('GB', 'ГБ'),
+            ('MB', 'МБ'),
+        ):
+            if upper_key.endswith(f'_{unit}'):
+                return cls._metadata_text(f'SETTINGS_VALUE_{unit}', '{value} ' + label, language).format(value=value)
         return None
 
     @classmethod
@@ -1281,23 +1741,27 @@ class BotConfigurationService:
         return parts or None
 
     @classmethod
-    def format_value_human(cls, key: str, value: Any) -> str:
+    def format_value_human(cls, key: str, value: Any, language: str | None = None) -> str:
         if key == 'SIMPLE_SUBSCRIPTION_SQUAD_UUID':
             if value is None:
-                return 'Любой доступный'
+                return cls._metadata_text('SETTINGS_VALUE_ANY_AVAILABLE', 'Любой доступный', language)
             if isinstance(value, str):
                 cleaned_value = value.strip()
                 if not cleaned_value:
-                    return 'Любой доступный'
+                    return cls._metadata_text('SETTINGS_VALUE_ANY_AVAILABLE', 'Любой доступный', language)
 
         if value is None:
             return '—'
 
         if isinstance(value, bool):
-            return '✅ ВКЛЮЧЕНО' if value else '❌ ВЫКЛЮЧЕНО'
+            return (
+                cls._metadata_text('SETTINGS_VALUE_ENABLED', '✅ ВКЛЮЧЕНО', language)
+                if value
+                else cls._metadata_text('SETTINGS_VALUE_DISABLED', '❌ ВЫКЛЮЧЕНО', language)
+            )
 
         if isinstance(value, (int, float)):
-            formatted = cls._format_numeric_with_unit(key, value)
+            formatted = cls._format_numeric_with_unit(key, value, language)
             return formatted or str(value)
 
         if isinstance(value, str):
@@ -1325,24 +1789,55 @@ class BotConfigurationService:
         return str(value)
 
     @classmethod
-    def get_setting_guidance(cls, key: str) -> dict[str, str]:
+    def get_setting_guidance(cls, key: str, language: str | None = None) -> dict[str, str]:
         definition = cls.get_definition(key)
         original = cls.get_original_value(key)
         type_label = definition.type_label
         hints = dict(cls.SETTING_HINTS.get(key, {}))
+        for field, value in hints.items():
+            # Only maintained static copy is translated. Example values and dependency
+            # keys remain verbatim unless the source itself contains explanatory prose.
+            if re.search('[А-Яа-я]', value):
+                hints[field] = cls._metadata_text(f'SETTINGS_HINT_{key}_{field.upper()}', value, language)
+            # These two display-name slots belong to our copy. Other braces are
+            # documentation for operator templates (e.g. {telegram_id}), not format
+            # arguments. Substitute once so braces inside a custom brand stay data.
+            hints[field] = re.sub(
+                r'\{(mulenpay_name|platega_name)\}',
+                lambda match: (
+                    settings.get_mulenpay_display_name()
+                    if match[1] == 'mulenpay_name'
+                    else settings.get_platega_display_name()
+                ),
+                hints[field],
+            )
 
-        base_description = (
-            hints.get('description')
-            or f'Параметр <b>{definition.display_name}</b> управляет категорией «{definition.category_label}».'
+        category_label = cls.get_category_label(definition.category_key, language)
+        default_description = (
+            cls._metadata_text(
+                'SETTINGS_HINT_DEFAULT_DESCRIPTION', 'Настройка категории «{category}».', language
+            ).format(category=category_label)
+            if language is not None
+            else f'Параметр <b>{definition.display_name}</b> управляет категорией «{definition.category_label}».'
         )
+
+        base_description = hints.get('description') or default_description
         base_format = hints.get('format') or (
-            'Булево значение (да/нет).'
+            cls._metadata_text('SETTINGS_HINT_DEFAULT_BOOL_FORMAT', 'Булево значение (да/нет).', language)
             if definition.python_type is bool
-            else 'Введите значение соответствующего типа (число или строку).'
+            else cls._metadata_text(
+                'SETTINGS_HINT_DEFAULT_VALUE_FORMAT',
+                'Введите значение соответствующего типа (число или строку).',
+                language,
+            )
         )
-        example = hints.get('example') or (cls.format_value_human(key, original) if original is not None else '—')
-        warning = hints.get('warning') or ('Неверные значения могут привести к некорректной работе бота.')
-        dependencies = hints.get('dependencies') or definition.category_label
+        example = hints.get('example') or (
+            cls.format_value_human(key, original, language) if original is not None else '—'
+        )
+        warning = hints.get('warning') or cls._metadata_text(
+            'SETTINGS_HINT_DEFAULT_WARNING', 'Неверные значения могут привести к некорректной работе бота.', language
+        )
+        dependencies = hints.get('dependencies') or category_label
 
         return {
             'description': base_description,
@@ -1517,15 +2012,59 @@ class BotConfigurationService:
             return formatted
         return _truncate(formatted)
 
+    @staticmethod
+    def as_choice_key(value: Any) -> str:
+        """Значение в том виде, в котором его можно сравнить с ``ChoiceOption.value``.
+
+        Варианты всегда описаны СТРОКАМИ, а значение приходит уже приведённым к
+        типу настройки: у булевой это ``True``/``False``, у числовой — ``int``.
+        Прямое сравнение с ``'true'`` не совпадает никогда, и настройка с
+        вариантами становится несохраняемой — PUT отвечает 400 на любое значение,
+        включая перечисленные в самих вариантах.
+
+        Отдельной ветки для булевых не нужно: ``str(True).lower()`` и так даёт
+        ``'true'``. Числа при этом не сливаются с ними — ``1`` остаётся ``'1'``.
+        """
+        return str(value).strip().lower()
+
     @classmethod
-    def get_choice_options(cls, key: str) -> list[ChoiceOption]:
+    def value_matches_choice(cls, key: str, value: Any) -> bool:
+        """Допустимо ли значение для настройки с перечисленными вариантами.
+
+        Настройка без вариантов принимает что угодно: ограничение задаётся
+        именно списком, а не самим фактом проверки.
+        """
+        options = cls.get_choice_options(key)
+        if not options:
+            return True
+        return cls.as_choice_key(value) in {cls.as_choice_key(option.value) for option in options}
+
+    @classmethod
+    def get_choice_options(cls, key: str, language: str | None = None) -> list[ChoiceOption]:
         cls.initialize_definitions()
-        dynamic = cls._get_dynamic_choice_options(key)
+        dynamic = cls._get_dynamic_choice_options(key, language)
         if dynamic is not None:
-            cls.CHOICES[key] = dynamic
-            cls._invalidate_choice_cache(key)
+            if language is None:
+                cls.CHOICES[key] = dynamic
+                cls._invalidate_choice_cache(key)
             return dynamic
-        return cls.CHOICES.get(key, [])
+        options = cls.CHOICES.get(key, [])
+        if language is None:
+            return options
+        localized = []
+        for option in options:
+            suffix = re.sub('[^A-Z0-9]+', '_', str(option.value).upper()).strip('_') or 'EMPTY'
+            prefix = f'SETTINGS_CHOICE_{key}_{suffix}'
+            localized.append(
+                ChoiceOption(
+                    option.value,
+                    cls._metadata_text(f'{prefix}_LABEL', option.label, language),
+                    cls._metadata_text(f'{prefix}_DESCRIPTION', option.description, language)
+                    if option.description
+                    else None,
+                )
+            )
+        return localized
 
     @classmethod
     def _invalidate_choice_cache(cls, key: str) -> None:
@@ -1533,17 +2072,17 @@ class BotConfigurationService:
         cls._choice_token_lookup.pop(key, None)
 
     @classmethod
-    def _get_dynamic_choice_options(cls, key: str) -> list[ChoiceOption] | None:
+    def _get_dynamic_choice_options(cls, key: str, language: str | None = None) -> list[ChoiceOption] | None:
         if key == 'SIMPLE_SUBSCRIPTION_PERIOD_DAYS':
-            return cls._build_simple_subscription_period_choices()
+            return cls._build_simple_subscription_period_choices(language)
         if key == 'SIMPLE_SUBSCRIPTION_DEVICE_LIMIT':
-            return cls._build_simple_subscription_device_choices()
+            return cls._build_simple_subscription_device_choices(language)
         if key == 'SIMPLE_SUBSCRIPTION_TRAFFIC_GB':
-            return cls._build_simple_subscription_traffic_choices()
+            return cls._build_simple_subscription_traffic_choices(language)
         return None
 
-    @staticmethod
-    def _build_simple_subscription_period_choices() -> list[ChoiceOption]:
+    @classmethod
+    def _build_simple_subscription_period_choices(cls, language: str | None = None) -> list[ChoiceOption]:
         raw_periods = str(getattr(settings, 'AVAILABLE_SUBSCRIPTION_PERIODS', '') or '')
         period_values: set[int] = set()
 
@@ -1572,7 +2111,7 @@ class BotConfigurationService:
             if not isinstance(price_value, int):
                 price_value = settings.BASE_SUBSCRIPTION_PRICE
 
-            label = f'{days} дн.'
+            label = cls._metadata_text('SETTINGS_CHOICE_DAYS', '{count} дн.', language).format(count=days)
             try:
                 if isinstance(price_value, int):
                     label = f'{label} — {settings.format_price(price_value)}'
@@ -1584,7 +2123,7 @@ class BotConfigurationService:
         return options
 
     @classmethod
-    def _build_simple_subscription_device_choices(cls) -> list[ChoiceOption]:
+    def _build_simple_subscription_device_choices(cls, language: str | None = None) -> list[ChoiceOption]:
         default_limit = getattr(settings, 'DEFAULT_DEVICE_LIMIT', 1) or 1
         try:
             default_limit = int(default_limit)
@@ -1609,14 +2148,20 @@ class BotConfigurationService:
         options: list[ChoiceOption] = []
         for count in range(1, upper_bound + 1):
             label = f'{count} {cls._pluralize_devices(count)}'
+            if language is not None:
+                label = cls._metadata_text('SETTINGS_CHOICE_DEVICES', 'Устройств: {count}', language).format(
+                    count=count
+                )
             if count == default_limit:
-                label = f'{label} (по умолчанию)'
+                label = cls._metadata_text('SETTINGS_CHOICE_DEFAULT', '{label} (по умолчанию)', language).format(
+                    label=label
+                )
             options.append(ChoiceOption(count, label))
 
         return options
 
-    @staticmethod
-    def _build_simple_subscription_traffic_choices() -> list[ChoiceOption]:
+    @classmethod
+    def _build_simple_subscription_traffic_choices(cls, language: str | None = None) -> list[ChoiceOption]:
         try:
             packages = settings.get_traffic_packages()
         except Exception as error:
@@ -1652,9 +2197,9 @@ class BotConfigurationService:
         options: list[ChoiceOption] = []
         for gb in sorted(traffic_values):
             if gb <= 0:
-                label = 'Безлимит'
+                label = cls._metadata_text('SETTINGS_CHOICE_UNLIMITED', 'Безлимит', language)
             else:
-                label = f'{gb} ГБ'
+                label = cls._metadata_text('SETTINGS_VALUE_GB', '{value} ГБ', language).format(value=gb)
 
             price_label = None
             for package in packages:
@@ -1836,7 +2381,7 @@ class BotConfigurationService:
         await cls.initialize()
 
     @classmethod
-    def deserialize_value(cls, key: str, raw_value: str | None) -> Any:
+    def deserialize_value(cls, key: str, raw_value: str | None, language: str | None = None) -> Any:
         if raw_value is None:
             return None
 
@@ -1849,13 +2394,29 @@ class BotConfigurationService:
                 return True
             if value_lower in {'0', 'false', 'off', 'no', 'нет'}:
                 return False
-            raise ValueError(f'Неверное булево значение: {raw_value}')
+            if language is None:
+                raise ValueError(f'Неверное булево значение: {raw_value}')
+            raise ValueError(
+                cls._metadata_text('BOT_SETTINGS_ERROR_BOOL', "Введите 'true' или 'false' (или 'да'/'нет')", language)
+            )
 
         if python_type is int:
-            return int(raw_value)
+            try:
+                return int(raw_value)
+            except ValueError as error:
+                if language is None:
+                    raise
+                raise ValueError(
+                    cls._metadata_text('BOT_SETTINGS_ERROR_INTEGER', 'Введите целое число.', language)
+                ) from error
 
         if python_type is float:
-            return float(raw_value)
+            try:
+                return float(raw_value)
+            except ValueError as error:
+                if language is None:
+                    raise
+                raise ValueError(cls._metadata_text('BOT_SETTINGS_ERROR_NUMBER', 'Введите число.', language)) from error
 
         return raw_value
 
@@ -1874,12 +2435,12 @@ class BotConfigurationService:
         return str(value)
 
     @classmethod
-    def parse_user_value(cls, key: str, user_input: str) -> Any:
+    def parse_user_value(cls, key: str, user_input: str, language: str | None = None) -> Any:
         definition = cls.get_definition(key)
         text = (user_input or '').strip()
 
         if text.lower() in {'отмена', 'cancel'}:
-            raise ValueError('Ввод отменен пользователем')
+            raise ValueError(cls._metadata_text('BOT_SETTINGS_ERROR_CANCELLED', 'Ввод отменен пользователем', language))
 
         if definition.is_optional and text.lower() in {'none', 'null', 'пусто', ''}:
             return None
@@ -1892,16 +2453,30 @@ class BotConfigurationService:
                 return True
             if lowered in {'0', 'false', 'off', 'no', 'нет', 'выкл', 'disable', 'disabled'}:
                 return False
-            raise ValueError("Введите 'true' или 'false' (или 'да'/'нет')")
+            raise ValueError(
+                cls._metadata_text('BOT_SETTINGS_ERROR_BOOL', "Введите 'true' или 'false' (или 'да'/'нет')", language)
+            )
 
         if python_type is int:
-            parsed_value: Any = int(text)
+            try:
+                parsed_value: Any = int(text)
+            except ValueError as error:
+                if language is None:
+                    raise
+                raise ValueError(
+                    cls._metadata_text('BOT_SETTINGS_ERROR_INTEGER', 'Введите целое число.', language)
+                ) from error
         elif python_type is float:
-            parsed_value = float(text.replace(',', '.'))
+            try:
+                parsed_value = float(text.replace(',', '.'))
+            except ValueError as error:
+                if language is None:
+                    raise
+                raise ValueError(cls._metadata_text('BOT_SETTINGS_ERROR_NUMBER', 'Введите число.', language)) from error
         else:
             parsed_value = text
 
-        choices = cls.get_choice_options(key)
+        choices = cls.get_choice_options(key, language)
         if choices:
             allowed_values = {option.value for option in choices}
             if python_type is str:
@@ -1911,11 +2486,32 @@ class BotConfigurationService:
                     parsed_value = normalized
                 elif parsed_value not in allowed_values:
                     readable = ', '.join(f'{option.label} ({cls.format_value(option.value)})' for option in choices)
-                    raise ValueError(f'Доступные значения: {readable}')
+                    raise ValueError(
+                        cls._metadata_text(
+                            'BOT_SETTINGS_ERROR_CHOICES', 'Доступные значения: {values}', language
+                        ).format(values=readable)
+                    )
             elif parsed_value not in allowed_values:
                 readable = ', '.join(f'{option.label} ({cls.format_value(option.value)})' for option in choices)
-                raise ValueError(f'Доступные значения: {readable}')
+                raise ValueError(
+                    cls._metadata_text('BOT_SETTINGS_ERROR_CHOICES', 'Доступные значения: {values}', language).format(
+                        values=readable
+                    )
+                )
 
+        if key == 'SUBSCRIPTION_MIRROR_LINKS':
+            from app.utils.subscription_mirrors import parse_mirror_origins
+
+            try:
+                parse_mirror_origins(parsed_value, strict=True)
+            except ValueError as error:
+                raise ValueError(
+                    cls._metadata_text(
+                        'SETTINGS_SUBSCRIPTION_MIRROR_LINKS_INVALID',
+                        'Use Label|https://domain, separated by semicolons. HTTPS origins only, no path or credentials; label up to 64 characters, at most 100 addresses.',
+                        language,
+                    )
+                ) from error
         return parsed_value
 
     @classmethod
@@ -1926,12 +2522,35 @@ class BotConfigurationService:
         value: Any,
         *,
         force: bool = False,
+        commit: bool = True,
     ) -> None:
+        """Сохранить настройку в БД и применить к живому процессу.
+
+        Коммит по умолчанию делает сама запись. Раньше запись только флашила, а
+        коммит оставался на вызывающем — и три ручки реферальной программы плюс
+        выключатель писем его не делали. Значение применялось к процессу
+        (админка показывала новое), а в базу не доезжало: сессия кабинета
+        закрывается без коммита. После перезапуска возвращалось старое, сколько
+        ни переключай.
+
+        ``commit=False`` — для пакетной записи, где несколько ключей должны
+        лечь одной транзакцией; такой вызывающий обязан коммитить сам.
+        """
         if cls.is_read_only(key) and not force:
             raise ReadOnlySettingError(f'Setting {key} is read-only')
 
+        if key == 'SUBSCRIPTION_MIRROR_LINKS':
+            from app.utils.subscription_mirrors import parse_mirror_origins
+
+            parse_mirror_origins(value, strict=True)
+
+        from app.services.cispay_recurrent_guard import guard_cispay_credentials
+
+        await guard_cispay_credentials(db, key, value)
         raw_value = cls.serialize_value(key, value)
         await upsert_system_setting(db, key, raw_value)
+        if commit:
+            await db.commit()
         if cls._is_env_override(key):
             logger.info('Настройка сохранена в БД, но не применена: значение задаётся через окружение', key=key)
             cls._overrides_raw.pop(key, None)
@@ -1954,11 +2573,22 @@ class BotConfigurationService:
         key: str,
         *,
         force: bool = False,
+        commit: bool = True,
     ) -> None:
+        """Убрать настройку из БД и вернуть значение по умолчанию.
+
+        Коммит — как у ``set_value``: по умолчанию свой, ``commit=False`` для
+        пакетной записи.
+        """
         if cls.is_read_only(key) and not force:
             raise ReadOnlySettingError(f'Setting {key} is read-only')
 
+        from app.services.cispay_recurrent_guard import guard_cispay_credentials
+
+        await guard_cispay_credentials(db, key, cls.get_original_value(key))
         await delete_system_setting(db, key)
+        if commit:
+            await db.commit()
         cls._overrides_raw.pop(key, None)
         if cls._is_env_override(key):
             logger.info('Настройка сброшена в БД, используется значение из окружения', key=key)
@@ -2007,13 +2637,6 @@ class BotConfigurationService:
                     )
                 except Exception as error:
                     logger.error('Не удалось обновить сервис автосинхронизации RemnaWave', error=error)
-            elif key == 'SUPPORT_SYSTEM_MODE':
-                try:
-                    from app.services.support_settings_service import SupportSettingsService
-
-                    SupportSettingsService.set_system_mode(str(value))
-                except Exception as error:
-                    logger.error('Не удалось синхронизировать SupportSettingsService', error=error)
             elif key in {
                 'BACKUP_AUTO_ENABLED',
                 'BACKUP_INTERVAL_HOURS',
@@ -2069,7 +2692,7 @@ class BotConfigurationService:
             )
 
     @classmethod
-    def get_setting_summary(cls, key: str) -> dict[str, Any]:
+    def get_setting_summary(cls, key: str, language: str | None = None) -> dict[str, Any]:
         definition = cls.get_definition(key)
         current = cls.get_current_value(key)
         original = cls.get_original_value(key)
@@ -2078,11 +2701,11 @@ class BotConfigurationService:
         return {
             'key': key,
             'name': definition.display_name,
-            'current': cls.format_value_human(key, current),
-            'original': cls.format_value_human(key, original),
+            'current': cls.format_value_human(key, current, language),
+            'original': cls.format_value_human(key, original, language),
             'type': definition.type_label,
             'category_key': definition.category_key,
-            'category_label': definition.category_label,
+            'category_label': cls.get_category_label(definition.category_key, language),
             'has_override': has_override,
             'is_read_only': cls.is_read_only(key),
         }

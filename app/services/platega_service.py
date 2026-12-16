@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import structlog
 
 from app.config import settings
+from app.logging_safety import safe_exception_summary
+
+
+if TYPE_CHECKING:
+    from app.services.payment.payer_identity import PayerIdentity
 
 
 logger = structlog.get_logger(__name__)
@@ -71,6 +76,7 @@ class PlategaService:
     async def create_payment(
         self,
         *,
+        payer: PayerIdentity,
         payment_method: int,
         amount: float,
         currency: str,
@@ -85,6 +91,9 @@ class PlategaService:
                 'amount': round(amount, 2),
                 'currency': currency,
             },
+            # docs.platega.io: user_email обязателен; userId — для части категорий.
+            # Один покупатель должен передаваться с одним идентификатором.
+            'metadata': payer.platega_metadata(),
         }
 
         if description:
@@ -112,6 +121,7 @@ class PlategaService:
     async def create_subscription(
         self,
         *,
+        payer: PayerIdentity,
         amount: float,
         currency: str,
         interval: int,
@@ -123,7 +133,12 @@ class PlategaService:
                 'amount': self._format_amount(amount),
                 'currency': currency,
                 'interval': interval,
+                # docs.platega.io «Создать подписку»: intervalCount обязателен. Каденс
+                # считается «одно списание за interval» (resolve_platega_interval).
+                'intervalCount': 1,
             },
+            # Тот же POST /transaction/process — metadata обязательна и здесь.
+            'metadata': payer.platega_metadata(),
         }
 
         if description:
@@ -290,10 +305,11 @@ class PlategaService:
                     endpoint=endpoint,
                     attempt=attempt,
                     max_retries=self._max_retries,
-                    error=error,
+                    error=safe_exception_summary(error),
+                    exc_info=True,
                 )
             except Exception as error:  # pragma: no cover - safety
-                logger.exception('Unexpected Platega error', error=error)
+                logger.exception('Unexpected Platega error', error=safe_exception_summary(error))
                 return _result(None, None)
 
             if attempt < self._max_retries:
@@ -305,7 +321,7 @@ class PlategaService:
                 max_retries=self._max_retries,
                 method=method,
                 endpoint=endpoint,
-                last_error=last_error,
+                last_error=safe_exception_summary(last_error),
             )
 
         return _result(None, None)
@@ -323,7 +339,9 @@ class PlategaService:
             try:
                 return json.loads(raw_text), raw_text
             except json.JSONDecodeError as error:
-                logger.error('Failed to decode Platega JSON response', url=response.url, error=error)
+                logger.error(
+                    'Failed to decode Platega JSON response', url=response.url, error=safe_exception_summary(error)
+                )
                 return None, raw_text
 
         return None, raw_text

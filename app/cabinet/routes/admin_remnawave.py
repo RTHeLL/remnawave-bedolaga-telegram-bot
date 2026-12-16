@@ -1048,9 +1048,10 @@ async def sync_from_panel(
     try:
         stats = await service.sync_users_from_panel(db, payload.mode)
         logger.info('Admin synced from panel (mode: )', telegram_id=admin.telegram_id, mode=payload.mode)
+        errors = stats.get('errors', 0)
         return SyncResponse(
-            success=True,
-            message='Sync from panel completed',
+            success=errors == 0,
+            message=f'Sync from panel completed with {errors} errors' if errors else 'Sync from panel completed',
             data=stats,
         )
     except RemnaWaveConfigurationError as exc:
@@ -1076,6 +1077,30 @@ async def sync_to_panel(
         success=True,
         message='Sync to panel completed',
         data=stats,
+    )
+
+
+@router.post('/sync/full', response_model=SyncResponse)
+async def sync_full(
+    admin: User = Depends(require_permission('remnawave:sync')),
+    db: AsyncSession = Depends(get_cabinet_db),
+) -> SyncResponse:
+    """Полная синхронизация: из панели в бота и серверы — как в боте и по расписанию. Панель — истина, в неё не пишем."""
+    from app.services.remnawave_sync_service import FullSyncAlreadyRunning, perform_full_sync
+
+    service = _get_service()
+    _ensure_configured(service)
+
+    try:
+        user_stats, server_stats = await perform_full_sync(db, service)
+    except FullSyncAlreadyRunning as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    logger.info('Admin ran full sync', telegram_id=admin.telegram_id)
+
+    return SyncResponse(
+        success=True,
+        message='Full sync completed',
+        data={**user_stats, 'servers': server_stats},
     )
 
 

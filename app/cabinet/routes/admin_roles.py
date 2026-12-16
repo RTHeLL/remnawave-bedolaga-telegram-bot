@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.crud.rbac import SUPERADMIN_LEVEL, AdminRoleCRUD, UserRoleCRUD
@@ -379,12 +379,17 @@ async def update_role(
 
     # System roles: only permissions can be extended, block is_active/level changes
     if role.is_system:
-        blocked = {'is_active', 'level'} & update_data.keys()
+        protected = {'is_active', 'level'} & update_data.keys()
+        blocked = {field for field in protected if update_data[field] != getattr(role, field)}
         if blocked:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f'Cannot change {", ".join(sorted(blocked))} on a system role',
             )
+        # Older clients send unchanged fields with every save. Accept them,
+        # but never include protected fields in the system-role write.
+        for field in protected:
+            update_data.pop(field)
 
     # Validate level change
     if 'level' in update_data and update_data['level'] >= admin_level:
@@ -548,7 +553,7 @@ async def revoke_role(
     from app.database.models import UserRole
 
     # Lock the assignment row (FOR UPDATE held until commit)
-    result = await db.execute(sa.select(UserRole).where(UserRole.id == assignment_id).with_for_update())
+    result = await db.execute(select(UserRole).where(UserRole.id == assignment_id).with_for_update())
     user_role = result.scalar_one_or_none()
     if not user_role:
         raise HTTPException(

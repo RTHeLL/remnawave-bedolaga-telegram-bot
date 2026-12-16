@@ -14,6 +14,7 @@ from app.services.faq_service import FaqService
 from app.states import AdminStates
 from app.utils.decorators import admin_required, error_handler
 from app.utils.display_mode import display_mode_label
+from app.utils.timezone import format_local_datetime
 from app.utils.validators import get_html_help_text, validate_html_tags
 
 
@@ -24,7 +25,7 @@ def _format_timestamp(value: datetime | None) -> str:
     if not value:
         return ''
     try:
-        return value.strftime('%d.%m.%Y %H:%M')
+        return format_local_datetime(value, '%d.%m.%Y %H:%M')
     except Exception:
         return ''
 
@@ -194,7 +195,7 @@ async def _build_overview(
                 text=texts.t(
                     'ADMIN_FAQ_DISPLAY_MODE_BUTTON',
                     '👁 Отображение: {mode}',
-                ).format(mode=display_mode_label(settings.FAQ_DISPLAY_MODE)),
+                ).format(mode=display_mode_label(settings.FAQ_DISPLAY_MODE, language=db_user.language)),
                 callback_data='admin_faq_display_mode',
             )
         ]
@@ -275,7 +276,7 @@ async def cycle_faq_display_mode(
     db: AsyncSession,
 ):
     texts = get_texts(db_user.language)
-    new_mode = await cycle_display_mode_setting(callback, db, 'FAQ_DISPLAY_MODE')
+    new_mode = await cycle_display_mode_setting(callback, db, 'FAQ_DISPLAY_MODE', language=db_user.language)
     if new_mode is None:
         return
 
@@ -288,7 +289,7 @@ async def cycle_faq_display_mode(
         texts.t(
             'ADMIN_DISPLAY_MODE_CHANGED',
             'Отображение: {mode}',
-        ).format(mode=display_mode_label(new_mode))
+        ).format(mode=display_mode_label(new_mode, language=db_user.language))
     )
 
 
